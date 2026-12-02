@@ -12,6 +12,28 @@ class AdbError(RuntimeError):
     pass
 
 
+class AdbTransportError(AdbError):
+    """ADB could not communicate with the selected device."""
+
+
+def is_adb_transport_failure(detail: str) -> bool:
+    return re.search(
+        r"device(?:\s+['\"][^'\"]+['\"])? (?:offline|unauthorized|not found)"
+        r"|no devices(?:/emulators)? found|(?:transport|connection) (?:error|closed|reset|lost)"
+        r"|error: closed\b|(?:connection|operation) timed out",
+        detail, re.IGNORECASE,
+    ) is not None
+
+
+def focused_component(windows: str) -> str:
+    for line in windows.splitlines():
+        if "mCurrentFocus=" in line:
+            match = re.search(r"\s([\w.]+/[\w.$]+)(?=[}\s]|$)", line)
+            if match:
+                return match[1]
+    return ""
+
+
 class Adb:
     def __init__(self, serial: str | None = None) -> None:
         self.serial = serial or os.environ.get("ADB_SERIAL") or os.environ.get("ANDROID_SERIAL")
@@ -44,7 +66,8 @@ class Adb:
             pass
         if check and proc.returncode != 0:
             detail = proc.stderr.decode("utf-8", "replace").strip() or proc.stdout.decode("utf-8", "replace").strip()
-            raise AdbError(f"{' '.join(command)} 失败：{detail}")
+            failure = AdbTransportError if is_adb_transport_failure(detail) else AdbError
+            raise failure(f"{' '.join(command)} 失败：{detail}")
         return proc.stdout
 
     def shell(self, *args: str, check: bool = True) -> bytes:
@@ -86,6 +109,27 @@ class Adb:
 
     def screencap(self) -> bytes:
         return self.run("exec-out", "screencap", "-p", timeout=10)
+
+    def foreground(self) -> str:
+        return focused_component(self.run("shell", "dumpsys", "window", timeout=10).decode("utf-8", "replace"))
+
+    def open_app(self, package: str) -> None:
+        """Open the same launcher activity as the app icon and verify focus."""
+        if self.foreground().partition("/")[0] == package:
+            return
+        intent = ("-a", "android.intent.action.MAIN", "-c", "android.intent.category.LAUNCHER")
+        resolved = self.run("shell", "cmd", "package", "resolve-activity", "--brief",
+                            *intent, package, timeout=10).decode("utf-8", "replace")
+        component = next((line.strip() for line in reversed(resolved.splitlines())
+                          if re.fullmatch(re.escape(package) + r"/[\w.$]+", line.strip())), "")
+        if not component:
+            raise AdbError("未找到目标应用的启动图标，请确认应用已安装")
+        self.run("shell", "am", "start", "-W", *intent, "-n", component, timeout=15)
+        for _ in range(6):
+            if self.foreground().partition("/")[0] == package:
+                return
+            time.sleep(.5)
+        raise AdbError("未确认目标应用已在前台，请检查手机是否解锁")
 
     # ---- 音量 -----------------------------------------------------------
     _VOLUME_INDEX = re.compile(r"streamVolume:(\d+)")

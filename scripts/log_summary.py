@@ -2,10 +2,10 @@
 """汇总运行日志（JSONL），用于事后分析。
 
 用法：
-    python3 tools/log_summary.py                     # 汇总 logs/ 下全部
-    python3 tools/log_summary.py --app soda          # 只看某个应用
-    python3 tools/log_summary.py --last 5            # 只看最近 5 份
-    python3 tools/log_summary.py path/to/a.jsonl ... # 指定文件
+    python3 scripts/log_summary.py                     # 汇总 logs/ 下全部
+    python3 scripts/log_summary.py --app soda          # 只看某个应用
+    python3 scripts/log_summary.py --last 5            # 只看最近 5 份
+    python3 scripts/log_summary.py path/to/a.jsonl ... # 指定文件
 """
 from __future__ import annotations
 

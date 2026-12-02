@@ -2,8 +2,8 @@
 
 
 a = Analysis(
-    ['droidfleet_gui.py'],
-    pathex=[],
+    ['scripts/droidfleet_gui.py'],
+    pathex=[SPECPATH],
     binaries=[],
     datas=[],
     hiddenimports=[],

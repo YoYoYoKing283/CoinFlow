@@ -1,0 +1,1960 @@
+#!/usr/bin/env python3
+"""CoinFlow 控制台：内嵌手机画面 + 一键运行各 App 脚本。
+
+- 启动后自动找当前在线的 adb 设备，并把画面嵌进窗口（优先 scrcpy，失败退回截图轮询）。
+- 右侧按 App 选择模式后点「运行」，脚本输出实时显示在下方日志区。
+- 不改变任何现有规则；只是把 soda / douyin / kuaishou 的入口收拢到一个界面。
+"""
+
+from __future__ import annotations
+
+import ctypes
+import io
+import ipaddress
+import json
+import os
+import queue
+import re
+import shutil
+import sqlite3
+import subprocess
+import sys
+import threading
+import time
+from collections import deque
+from ctypes import wintypes
+from dataclasses import dataclass
+from datetime import date, datetime
+from pathlib import Path
+
+import tkinter as tk
+from tkinter import font as tkfont, messagebox, simpledialog, ttk
+from PIL import Image, ImageTk
+
+if not getattr(sys, "frozen", False):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from droidfleet import alerts, earnings, log_storage, window_layout
+from droidfleet.rules import RuleError, load_rules
+
+APP_NAME = "CoinFlow"
+APP_TITLE = f"{APP_NAME} 控制台"
+CREATE_NO_WINDOW = 0x08000000
+CONSOLE_LOG = "控制台"
+
+GWL_STYLE = -16
+WS_CHILD = 0x40000000
+WS_POPUP = 0x80000000
+WS_CAPTION = 0x00C00000
+WS_THICKFRAME = 0x00040000
+WS_VISIBLE = 0x10000000
+SWP_NOZORDER = 0x0004
+SWP_NOACTIVATE = 0x0010
+SWP_FRAMECHANGED = 0x0020
+SWP_ASYNCWINDOWPOS = 0x4000
+EMBEDDED_RESIZE_INTERVAL_MS = 150
+
+user32 = ctypes.windll.user32
+user32.GetClientRect.argtypes = (wintypes.HWND, ctypes.POINTER(wintypes.RECT))
+user32.GetWindowRect.argtypes = (wintypes.HWND, ctypes.POINTER(wintypes.RECT))
+user32.ClientToScreen.argtypes = (wintypes.HWND, ctypes.POINTER(wintypes.POINT))
+user32.SetWindowPos.argtypes = (wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int,
+                                ctypes.c_int, ctypes.c_int, wintypes.UINT)
+user32.SetParent.argtypes = (wintypes.HWND, wintypes.HWND)
+user32.SetParent.restype = wintypes.HWND
+user32.GetParent.argtypes = (wintypes.HWND,)
+user32.GetParent.restype = wintypes.HWND
+
+
+# --------------------------------------------------------------------------- 环境
+
+def app_dir() -> Path:
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parents[1]
+
+
+def first_existing(*paths: str) -> str | None:
+    for item in paths:
+        found = shutil.which(item)
+        if found:
+            return found
+        if Path(item).is_file():
+            return item
+    return None
+
+
+def find_adb() -> str | None:
+    local = os.environ.get("LOCALAPPDATA", "")
+    return first_existing("adb", str(Path(local) / "Android" / "platform-tools" / "adb.exe"))
+
+
+def find_scrcpy() -> str | None:
+    local = os.environ.get("LOCALAPPDATA", "")
+    return first_existing("scrcpy", str(Path(local) / "scrcpy" / "scrcpy.exe"))
+
+
+def find_python() -> str:
+    local = os.environ.get("LOCALAPPDATA", "")
+    candidates = [
+        os.environ.get("DROIDFLEET_PYTHON", ""),
+        str(Path(local) / "Programs" / "Python" / "Python311" / "python.exe"),
+        "python",
+    ]
+    for item in candidates:
+        if item and (shutil.which(item) or Path(item).is_file()):
+            return item
+    return "python"
+
+
+ADB = find_adb()
+SCRCPY = find_scrcpy()
+PYTHON = find_python()
+BASE = app_dir()
+SCRIPTS = BASE / "scripts"
+
+
+def child_env() -> dict:
+    env = os.environ.copy()
+    env["PYTHONUTF8"] = "1"
+    env["PYTHONIOENCODING"] = "utf-8"
+    parts = []
+    if ADB:
+        parts.append(str(Path(ADB).parent))
+    if SCRCPY:
+        parts.append(str(Path(SCRCPY).parent))
+    parts.append(env.get("PATH", ""))
+    env["PATH"] = ";".join(p for p in parts if p)
+    return env
+
+
+def log_directory() -> Path:
+    rules_path = Path(os.environ.get("DROIDFLEET_RULES_DIR") or "rules").expanduser()
+    try:
+        directory = load_rules(root=BASE / rules_path).get("logging.dir", "logs")
+    except (OSError, RuleError, ValueError):
+        directory = "logs"
+    return BASE / str(directory)
+
+
+def format_log_size(size: int) -> str:
+    for unit, factor in (("GB", 10**9), ("MB", 10**6), ("KB", 10**3)):
+        if size >= factor:
+            return f"{size / factor:.1f} {unit}"
+    return f"{size} B"
+
+
+def adb_run(args, serial: str | None = None, timeout: float = 15) -> subprocess.CompletedProcess:
+    cmd = [ADB] if ADB else ["adb"]
+    if serial:
+        cmd += ["-s", serial]
+    cmd += args
+    return subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8",
+                          errors="replace", timeout=timeout, env=child_env(),
+                          creationflags=CREATE_NO_WINDOW)
+
+
+def device_report() -> list[tuple[str, str]] | None:
+    """读取设备列表，ADB 查询失败时返回 None。"""
+    try:
+        result = adb_run(["devices"], timeout=6)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if result.returncode != 0:
+        return None
+    items = []
+    for line in result.stdout.splitlines()[1:]:
+        parts = line.split()
+        if len(parts) >= 2:
+            items.append((parts[0], parts[1]))
+    return items
+
+
+def wireless_endpoint(address: str, port: str) -> str:
+    try:
+        host = ipaddress.IPv4Address(address)
+    except ipaddress.AddressValueError as error:
+        raise ValueError("请输入由四段数字组成的 IPv4 地址。") from error
+    if not re.fullmatch(r"[0-9]{1,5}", port) or not 1 <= int(port) <= 65535:
+        raise ValueError("调试端口必须在 1 到 65535 之间。")
+    return f"{host}:{int(port)}"
+
+
+class WirelessDialog(simpledialog.Dialog):
+    def __init__(self, parent, saved: str):
+        self.initial_address, _, self.initial_port = saved.rpartition(":")
+        try:
+            wireless_endpoint(self.initial_address, self.initial_port)
+        except ValueError:
+            self.initial_address, self.initial_port = "", ""
+        super().__init__(parent, title="无线连接")
+
+    @staticmethod
+    def address_input(value: str) -> bool:
+        return re.fullmatch(r"[0-9]{0,3}(?:\.[0-9]{0,3}){0,3}", value) is not None
+
+    @staticmethod
+    def port_input(value: str) -> bool:
+        return re.fullmatch(r"[0-9]{0,5}", value) is not None
+
+    def body(self, parent):
+        ttk.Label(parent, text="使用手机「无线调试」主页面的地址和端口。\n通过 EasyTier 时填写手机的虚拟 IP。",
+                  justify="left").grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 8))
+        self.address = tk.StringVar(parent, value=self.initial_address)
+        self.port = tk.StringVar(parent, value=self.initial_port)
+        ttk.Label(parent, text="IP 地址").grid(row=1, column=0, sticky="w", padx=(0, 8))
+        entry = ttk.Entry(parent, textvariable=self.address, width=19, validate="key",
+                          validatecommand=(parent.register(self.address_input), "%P"))
+        entry.grid(row=1, column=1, sticky="ew")
+        ttk.Label(parent, text="端口号").grid(row=2, column=0, sticky="w", padx=(0, 8), pady=(6, 0))
+        ttk.Entry(parent, textvariable=self.port, width=8, validate="key",
+                  validatecommand=(parent.register(self.port_input), "%P")).grid(
+                      row=2, column=1, sticky="w", pady=(6, 0))
+        return entry
+
+    def buttonbox(self):
+        box = ttk.Frame(self, padding=(8, 0, 8, 5))
+        ttk.Button(box, text="连接", command=self.ok, default="active").pack(side="left", padx=4)
+        ttk.Button(box, text="取消", command=self.cancel).pack(side="left", padx=4)
+        self.bind("<Return>", self.ok)
+        self.bind("<Escape>", self.cancel)
+        box.pack()
+
+    def validate(self):
+        try:
+            self.result = wireless_endpoint(self.address.get(), self.port.get())
+        except ValueError as error:
+            messagebox.showerror("无线连接", str(error), parent=self)
+            return False
+        return True
+
+
+def connect_wireless_device(endpoint: str) -> tuple[bool, str]:
+    state = dict(device_report() or ()).get(endpoint)
+    if state == "device":
+        return True, ""
+    try:
+        if state == "offline":
+            adb_run(["disconnect", endpoint], timeout=5)
+        result = adb_run(["connect", endpoint], timeout=15)
+    except subprocess.TimeoutExpired:
+        return False, "连接超时。请检查手机的调试端口和网络是否可达。"
+    except OSError as error:
+        return False, f"无法启动 ADB：{error}"
+
+    detail = (result.stdout.strip() or result.stderr.strip()).splitlines()
+    reason = detail[-1] if detail else "ADB 未返回连接结果"
+    response = " ".join(detail).lower()
+    if "10061" in response or "connection refused" in response:
+        return False, "目标端口拒绝连接。请保持手机无线调试开启，并使用主页面显示的当前调试端口。"
+    if "10060" in response or "timed out" in response:
+        return False, "目标端口无响应。请检查 EasyTier 节点是否在线，并核对手机主页面的端口。"
+    if "failed to authenticate" in response or "authentication failed" in response:
+        return False, "ADB 身份验证失败。请在手机「无线调试」的已配对设备中检查此电脑。"
+
+    failed = result.returncode != 0 or "cannot connect" in response or "failed to connect" in response
+    deadline = time.monotonic() + 10
+    while True:
+        state = dict(device_report() or ()).get(endpoint)
+        if state == "device":
+            return True, ""
+        if state == "unauthorized":
+            return False, "手机尚未授权。请检查无线调试的已配对设备。"
+        remaining = deadline - time.monotonic()
+        if failed or remaining <= 0:
+            break
+        time.sleep(min(0.5, remaining))
+
+    if not failed and state == "offline":
+        return False, "ADB 连接未完成，设备仍离线。请核对手机当前调试端口和配对状态。"
+    if not failed and response.startswith(("connected to ", "already connected to ")):
+        return False, "ADB 还未将设备登记为在线。请检查手机无线调试及已配对设备状态。"
+    return False, f"{reason}。请核对无线调试主页面的端口。"
+
+
+# --------------------------------------------------------------------------- 窗口内嵌
+
+def find_window(title: str, timeout: float = 8.0) -> int | None:
+    end = time.time() + timeout
+    while time.time() < end:
+        found: list[int] = []
+
+        @ctypes.WINFUNCTYPE(ctypes.c_bool, wintypes.HWND, wintypes.LPARAM)
+        def callback(hwnd, _param):
+            length = user32.GetWindowTextLengthW(hwnd)
+            if length:
+                buf = ctypes.create_unicode_buffer(length + 1)
+                user32.GetWindowTextW(hwnd, buf, length + 1)
+                if buf.value == title:
+                    found.append(hwnd)
+                    return False
+            return True
+
+        user32.EnumWindows(callback, 0)
+        if found:
+            return found[0]
+        time.sleep(0.15)
+    return None
+
+
+class ScrcpyMirror:
+    """把 scrcpy 的窗口挂到 Tk 的 Frame 里。"""
+
+    def __init__(self, app: "App", host_hwnd: int, serial: str, on_fail):
+        self.app = app
+        self.host_hwnd = host_hwnd      # 主线程里取的 HWND，工作线程不再碰 Tk
+        self.serial = serial
+        self.on_fail = on_fail
+        self.proc: subprocess.Popen | None = None
+        self.hwnd: int | None = None
+        self.resize_job: str | None = None
+        self.title = f"{APP_NAME}Embed-{os.getpid()}-{int(time.time() * 1000) % 100000}"
+        self.dead = False
+
+    def start(self):
+        if not SCRCPY:
+            self.on_fail("未找到 scrcpy")
+            return
+        cmd = [
+            SCRCPY, "-s", self.serial,
+            "--no-audio", "--stay-awake", "--window-borderless",
+            # 默认的 direct3d11 渲染器在跨进程 SetParent 后会黑屏/退出，opengl 正常
+            "--render-driver=opengl",
+            "--no-window-aspect-ratio-lock",
+            "--window-title", self.title,
+            "--window-x", "-3000", "--window-y", "0",
+        ]
+        log_dir = log_directory()
+        log_dir.mkdir(parents=True, exist_ok=True)
+        self.log_path = log_dir / f"gui-scrcpy-{date.today():%Y%m%d}.log"
+        try:
+            self.log_file = open(self.log_path, "ab")
+            self.proc = subprocess.Popen(cmd, stdout=self.log_file,
+                                         stderr=subprocess.STDOUT,
+                                         creationflags=CREATE_NO_WINDOW, env=child_env())
+        except Exception as error:  # pragma: no cover - 取决于本机环境
+            self.on_fail(f"scrcpy 启动失败: {error}")
+            return
+        threading.Thread(target=self._attach, daemon=True).start()
+        threading.Thread(target=self._watch, daemon=True).start()
+
+    def _watch(self):
+        proc = self.proc
+        if not proc:
+            return
+        code = proc.wait()
+        if not self.dead:
+            self.on_fail(f"scrcpy 已退出（code {code}）")
+
+    def _attach(self):
+        hwnd = find_window(self.title, timeout=20)
+        if self.dead:
+            self._kill_proc()
+            return
+        if not hwnd:
+            self.on_fail("等不到 scrcpy 窗口")
+            return
+        style = user32.GetWindowLongW(hwnd, GWL_STYLE) & 0xFFFFFFFF
+        style = (style & ~(WS_POPUP | WS_CAPTION | WS_THICKFRAME)) | WS_CHILD | WS_VISIBLE
+        if style & 0x80000000:  # SetWindowLongW 需要 32 位有符号值
+            style -= 0x100000000
+        user32.SetWindowLongW(hwnd, GWL_STYLE, ctypes.c_long(style))
+        user32.SetParent(hwnd, self.host_hwnd)
+        if user32.GetParent(hwnd) != self.host_hwnd:
+            self.on_fail("无法将 scrcpy 窗口嵌入控制台")
+            return
+        self.app.root.after(0, lambda: self._after_attach(hwnd))
+
+    def _after_attach(self, hwnd: int):
+        """沿主线程走：重新贴合尺寸并更新状态。"""
+        if self.dead or self.app.mirror is not self:
+            user32.SetParent(hwnd, 0)
+            self._kill_proc()
+            return
+        self.hwnd = hwnd
+        self.app._embed_fails = 0
+        self.resize(frame_changed=True)
+        # 手机旋转会改变 scrcpy 子窗口，Tk 宿主不一定收到尺寸事件。
+        self.resize_job = self.app.root.after(EMBEDDED_RESIZE_INTERVAL_MS, self._sync_bounds)
+        self.app.set_status(f"内嵌投屏（scrcpy {self.serial}）")
+
+    def _sync_bounds(self):
+        self.resize_job = None
+        if self.dead or self.app.mirror is not self or not self.hwnd:
+            return
+        self.resize()
+        self.resize_job = self.app.root.after(EMBEDDED_RESIZE_INTERVAL_MS, self._sync_bounds)
+
+    def resize(self, *, frame_changed: bool = False):
+        hwnd = self.hwnd
+        if not hwnd or self.dead or self.app.mirror is not self:
+            return
+        host, current = wintypes.RECT(), wintypes.RECT()
+        origin = wintypes.POINT(0, 0)
+        if (user32.GetParent(hwnd) != self.host_hwnd
+                or not user32.GetClientRect(self.host_hwnd, ctypes.byref(host))
+                or not user32.ClientToScreen(self.host_hwnd, ctypes.byref(origin))
+                or not user32.GetWindowRect(hwnd, ctypes.byref(current))):
+            return
+        width, height = host.right - host.left, host.bottom - host.top
+        if width <= 0 or height <= 0:
+            return
+        if not frame_changed and (current.left, current.top, current.right, current.bottom) == (
+                origin.x, origin.y, origin.x + width, origin.y + height):
+            return
+        flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS
+        if frame_changed:
+            flags |= SWP_FRAMECHANGED
+        user32.SetWindowPos(hwnd, None, 0, 0, width, height, flags)
+
+    def _kill_proc(self):
+        if self.proc and self.proc.poll() is None:
+            self.proc.terminate()
+            try:
+                self.proc.wait(timeout=3)
+            except Exception:
+                self.proc.kill()
+        self.proc = None
+        log_file = getattr(self, "log_file", None)
+        if log_file:
+            try:
+                log_file.close()
+            except Exception:
+                pass
+            self.log_file = None
+
+    def stop(self):
+        self.dead = True
+        if self.resize_job is not None:
+            self.app.root.after_cancel(self.resize_job)
+            self.resize_job = None
+        if self.hwnd:
+            # 先把窗口从 Tk 里摘出来，避免切换设备时残留黑块
+            try:
+                user32.SetParent(self.hwnd, 0)
+                user32.ShowWindow(self.hwnd, 0)
+            except Exception:
+                pass
+        self.hwnd = None
+        self._kill_proc()
+
+
+class PollMirror:
+    """兜底：定时截图显示，点画面即点手机。"""
+
+    def __init__(self, app: "App", canvas: tk.Canvas, serial: str, on_fail):
+        self.app = app
+        self.canvas = canvas
+        self.serial = serial
+        self.on_fail = on_fail
+        self.stop_event = threading.Event()
+        self.queue: queue.Queue = queue.Queue(maxsize=1)
+        self.photo = None
+        self.frame = None
+        self.latest_layout: tuple[tuple[int, int], int] | None = None
+        self.displayed = None
+        self.last_frame = time.monotonic()
+        self.item = None
+        self.paint_job = None
+        self.tap_binding = self.canvas.bind("<Button-1>", self._tap)
+        self.resize_binding = self.canvas.bind("<Configure>", self._redraw)
+
+    def start(self):
+        threading.Thread(target=self._loop, daemon=True).start()
+        self.paint_job = self.canvas.after(60, self._paint)
+
+    def _loop(self):
+        while not self.stop_event.is_set():
+            started = time.monotonic()
+            try:
+                proc = subprocess.run(
+                    ([ADB] if ADB else ["adb"]) + ["-s", self.serial, "exec-out", "screencap", "-p"],
+                    capture_output=True, timeout=20, env=child_env(),
+                    creationflags=CREATE_NO_WINDOW,
+                )
+                data = proc.stdout
+            except Exception:
+                time.sleep(0.5)
+                continue
+            if data[:8] == b"\x89PNG\r\n\x1a\n":
+                try:
+                    image = Image.open(io.BytesIO(data))
+                    image.load()
+                    layout = self.latest_layout
+                    if layout is None or layout[0] != image.size:
+                        # 仅在截图尺寸改变时更新，按到旧方向的点击会被忽略。
+                        layout = (image.size, 0 if layout is None else layout[1] + 1)
+                        self.latest_layout = layout
+                    try:
+                        self.queue.get_nowait()
+                    except queue.Empty:
+                        pass
+                    self.queue.put((image, layout))
+                    self.last_frame = time.monotonic()
+                except Exception:
+                    pass
+            self.stop_event.wait(max(0.05, 0.3 - (time.monotonic() - started)))
+
+    def _paint(self):
+        self.paint_job = None
+        if self.stop_event.is_set():
+            return
+        try:
+            self.frame = self.queue.get_nowait()
+        except queue.Empty:
+            pass
+        else:
+            self._redraw()
+        self.paint_job = self.canvas.after(60, self._paint)
+
+    def _redraw(self, _event=None):
+        if self.stop_event.is_set() or self.frame is None:
+            return
+        image, layout = self.frame
+        cw, ch = self.canvas.winfo_width(), self.canvas.winfo_height()
+        if cw < 2 or ch < 2:
+            return
+        try:
+            ratio = min(cw / image.width, ch / image.height)
+            width = max(1, min(cw, round(image.width * ratio)))
+            height = max(1, min(ch, round(image.height * ratio)))
+            left, top = (cw - width) // 2, (ch - height) // 2
+            photo = ImageTk.PhotoImage(image.resize((width, height), Image.BILINEAR))
+            if self.item is None:
+                self.item = self.canvas.create_image(left, top, image=photo, anchor="nw")
+            else:
+                self.canvas.itemconfigure(self.item, image=photo)
+                self.canvas.coords(self.item, left, top)
+            self.photo = photo
+            self.displayed = (layout, (left, top, width, height))
+        except Exception:
+            pass
+
+    def _tap(self, event):
+        if self.stop_event.is_set() or self.displayed is None:
+            return
+        layout, (left, top, width, height) = self.displayed
+        if layout != self.latest_layout:
+            return
+        if not (left <= event.x < left + width and top <= event.y < top + height):
+            return
+        (device_width, device_height), _ = layout
+        x = (event.x - left) * device_width // width
+        y = (event.y - top) * device_height // height
+        threading.Thread(target=self._do_tap, args=(x, y, layout), daemon=True).start()
+
+    def _do_tap(self, x: int, y: int, layout: tuple[tuple[int, int], int]):
+        if self.stop_event.is_set() or layout != self.latest_layout:
+            return
+        try:
+            adb_run(["shell", "input", "tap", str(x), str(y)], self.serial, timeout=8)
+        except Exception:
+            pass
+
+    def stop(self):
+        self.stop_event.set()
+        if self.paint_job is not None:
+            self.canvas.after_cancel(self.paint_job)
+            self.paint_job = None
+        if self.tap_binding is not None:
+            self.canvas.unbind("<Button-1>", self.tap_binding)
+            self.tap_binding = None
+        if self.resize_binding is not None:
+            self.canvas.unbind("<Configure>", self.resize_binding)
+            self.resize_binding = None
+        if self.item is not None:
+            self.canvas.delete(self.item)
+            self.item = None
+        self.photo = None
+        self.frame = None
+        self.displayed = None
+
+
+# --------------------------------------------------------------------------- 脚本清单
+
+@dataclass(frozen=True)
+class ConsoleTask:
+    label: str
+    detail: str
+    key: str | None = None
+
+
+SODA_FULL_AUTO = ConsoleTask(
+    "全自动",
+    "按开宝箱得金币 → 逛街赚金币 → 看广告赚金币 → 翻卡赢金币的顺序巡检。"
+    "OCR 确认可开始才执行，每项结算后至少间隔 30 秒。点「停止脚本」结束。",
+    "full",
+)
+
+DOUYIN_FULL_AUTO = ConsoleTask(
+    "全自动",
+    "按看广告赚金币 → 逛街赚钱的顺序循环，只执行入口已确认的任务。",
+    "full",
+)
+
+SODA_TASKS = (
+    ConsoleTask("听歌赚金币", "只处理「待领取」，逐个领取并「开心收下」。", "listen"),
+    ConsoleTask("签到得金币", "从福利页打开签到卡，按页面提示完成听歌并核对当天的领奖状态。", "check-in"),
+    ConsoleTask("逛街赚金币", "倒计时 5 秒不变时滑动。到底后向上返回，出现奖励后点「开心收下」。", "shop"),
+    ConsoleTask("看广告赚金币", "按本轮可得金额处理续看，到账后返回。", "ad"),
+    ConsoleTask("连续看广告赚金币", "观看当前档位并结算，核对后续可得金币。", "video"),
+    ConsoleTask("看视频赚金币", "领取待领奖励，处理膨胀广告，列表到底后回滚。", "watch"),
+    ConsoleTask("翻卡赢金币", "先数未开卡片，逐卡完成要求的广告后收下。", "flip-card"),
+    ConsoleTask("开宝箱得金币", "点击可开的宝箱，按金额处理追加奖励。", "chest"),
+)
+
+DOUYIN_TASKS = (
+    ConsoleTask("连续看视频", "读取任务卡的当前目标，监测右侧圆形进度，刷满后返回核对解锁。", "video"),
+    ConsoleTask("看广告赚金币", "等右上角显示领取成功。续看至少 100 金币才继续，最后收下累计奖励。", "ad"),
+    ConsoleTask("逛街赚钱", "持续核对倒计时，停滞时滑动，归零后领取并核对任务进度。", "shop"),
+)
+
+KUAISHOU_TASKS = (
+    ConsoleTask("搜索看广告", "逐个搜索推荐热词。左上角显示领取成功后返回，遇到续看奖励继续观看。", "搜索看广告"),
+)
+
+TASK_TABS = (
+    ("soda", "汽水音乐", "逐项执行。排除查额和红包雨。", SODA_TASKS),
+    ("douyin", "抖音极速版", "从「赚钱」进入，确认任务进度后执行。", DOUYIN_TASKS),
+    ("kuaishou", "快手极速版", "从「去赚钱」进入，逐个完成推荐热词。", KUAISHOU_TASKS),
+)
+AUTOMATION_TASKS = {
+    "soda": (SODA_FULL_AUTO, "开宝箱 → 逛街 → 看广告 → 翻卡"),
+    "douyin": (DOUYIN_FULL_AUTO, "看广告 → 逛街"),
+}
+TASK_COMMANDS = {
+    "soda": ("soda.py", "auto"),
+    "douyin": ("douyin_rewards.py", "--task"),
+    "kuaishou": ("kuaishou_rewards.py", "--open-task"),
+}
+COMMON_TASK_RULES = (
+    "遇到银行卡、信用卡、实名、查额、付费、下载和邀请等任务时跳过。\n\n"
+    "以领取提示、任务进度或余额确认结算。无法确认时保留当前状态。"
+)
+TASK_RULES = "每轮广告或视频明确可得至少 100 金币才看。累计金额和最高金额需另行核对。\n\n" + COMMON_TASK_RULES
+SEARCH_RULES = "逐个点击推荐热词。等待左上角确认到账，遇到续看奖励继续，回热词页再做下一项。\n\n" + COMMON_TASK_RULES
+
+COIN_EVENT_PREFIX = "DROIDFLEET_COIN\t"
+SCRIPT_APPS = {"soda.py": "soda", "douyin_rewards.py": "douyin", "kuaishou_rewards.py": "kuaishou"}
+
+
+@dataclass(frozen=True)
+class LogHeading:
+    title: str
+
+
+@dataclass(frozen=True)
+class CoinUpdate:
+    task: str
+    at: datetime
+    scope: str
+    delta: int | None
+
+
+@dataclass(frozen=True)
+class DeviceJob:
+    process: subprocess.Popen
+    app: str | None
+
+
+@dataclass(frozen=True)
+class JobOutput:
+    device: str | None
+    pid: int
+    entry: LogHeading | CoinUpdate | alerts.Alert | str | None
+
+
+@dataclass
+class LiveCoins:
+    task: str
+    day: date
+    received: int = 0
+    running: bool = True
+    delta: int | None = None
+
+    def text(self) -> str:
+        if self.running:
+            note = f"本次已收到 {self.received:+,}" if self.received else "等待本次到账"
+        else:
+            note = "本次结算待确认" if self.delta is None else f"本次结算 {self.delta:+,}"
+        return f"{self.task}\n{note}"
+
+
+@dataclass(frozen=True)
+class LogStorageUpdate:
+    result: log_storage.LogStorage | None
+    prune: bool
+    error: str = ""
+
+
+def read_earning(text: str) -> CoinUpdate | None:
+    try:
+        event = json.loads(text)
+    except ValueError:
+        return None
+    if not isinstance(event, dict):
+        return None
+    task, delta, scope = event.get("task"), event.get("delta"), event.get("scope")
+    if not isinstance(task, str) or not task.strip() or scope not in ("start", "credit", "task"):
+        return None
+    if type(delta) is not int and not (scope == "task" and delta is None):
+        return None
+    if scope == "credit" and delta <= 0:
+        return None
+    try:
+        at = datetime.fromisoformat(event.get("at")).astimezone()
+    except (TypeError, ValueError):
+        at = datetime.now().astimezone()
+    return CoinUpdate(task.strip(), at, scope, delta)
+
+
+class CoinPanel(ttk.LabelFrame):
+    """展示当前应用今日结算和正在运行的任务。"""
+
+    def __init__(self, panel, tasks: tuple[ConsoleTask, ...]):
+        super().__init__(panel, text="今日金币", padding=(8, 5))
+        self.task_names = {task.key: task.label for task in tasks if task.key is not None}
+        self.day: date | None = None
+        self.records: tuple[earnings.SettledEarning, ...] | None = None
+        summary = ttk.Frame(self)
+        summary.pack(fill="x")
+        self.amount = ttk.Label(summary, text="0", style="Coin.Amount.TLabel")
+        self.amount.grid(row=0, column=0, sticky="w")
+        self.caption = ttk.Label(summary, text="暂无今日记录", foreground="#505c67")
+        self.caption.grid(row=1, column=0, sticky="w")
+        self.detail = ttk.Label(summary, text="", anchor="e", justify="right", foreground="#405166")
+        self.detail.grid(row=0, column=1, rowspan=2, sticky="nsew", padx=(10, 0))
+        summary.columnconfigure(1, weight=1)
+        summary.bind("<Configure>", lambda event: self.detail.configure(
+            wraplength=max(90, event.width - self.amount.winfo_reqwidth() - 78)))
+
+        views = ttk.Notebook(self)
+        views.pack(fill="x", pady=(5, 0))
+        self.totals = self._make_table(views, "任务合计", (
+            ("task", "任务", "w", False),
+            ("runs", "次数", "e", True),
+            ("amount", "到账", "e", True),
+        ))
+        self.history = self._make_table(views, "到账明细", (
+            ("time", "时间", "w", False),
+            ("task", "任务", "w", True),
+            ("amount", "变动", "e", False),
+        ))
+
+    def resize_columns(self, display: window_layout.Display):
+        pixel = display.pixels
+        font = tkfont.nametofont("TkDefaultFont", self)
+        task_width = max((font.measure(label) for label in self.task_names.values()), default=0) + pixel(20)
+        sizes = (
+            (self.totals, (("task", max(pixel(138), task_width), max(pixel(105), task_width)),
+                           ("runs", pixel(54), pixel(41)), ("amount", pixel(82), pixel(62)))),
+            (self.history, (("time", max(pixel(73), font.measure("23:59:59") + pixel(12)), pixel(65)),
+                            ("task", pixel(126), pixel(64)), ("amount", pixel(82), pixel(62)))),
+        )
+        for tree, columns in sizes:
+            for key, width, minimum in columns:
+                tree.column(key, width=width, minwidth=minimum)
+
+    @staticmethod
+    def _make_table(views: ttk.Notebook, label: str, columns) -> ttk.Treeview:
+        frame = ttk.Frame(views)
+        views.add(frame, text=label)
+        tree = ttk.Treeview(frame, columns=[item[0] for item in columns], show="headings", height=3,
+                            selectmode="browse", style="Coin.Treeview")
+        for key, title, align, stretch in columns:
+            tree.heading(key, text=title, anchor=align)
+            tree.column(key, stretch=stretch, anchor=align)
+        scroll = ttk.Scrollbar(frame, orient="vertical", command=tree.yview)
+        tree.configure(yscrollcommand=scroll.set)
+        scroll.pack(side="right", fill="y")
+        tree.pack(side="left", fill="both", expand=True)
+        tree.tag_configure("gain", foreground="#0e694f")
+        tree.tag_configure("unconfirmed", foreground="#505c67")
+        return tree
+
+    @staticmethod
+    def _fill_table(tree: ttk.Treeview, rows) -> None:
+        old = tree.get_children()
+        top = round(tree.yview()[0] * len(old))
+        anchor = old[top] if 0 < top < len(old) else None
+        selected = tree.selection()
+        if old:
+            tree.delete(*old)
+        for key, cells, tag in rows:
+            tree.insert("", "end", iid=key, values=cells, tags=(tag,) if tag else ())
+        tree.selection_set([key for key in selected if tree.exists(key)])
+        if anchor is not None and tree.exists(anchor):
+            tree.yview_moveto(tree.index(anchor) / len(rows))
+
+    def set_day(self, day: date):
+        if day == self.day:
+            return
+        self.day = day
+        self.configure(text=f"今日金币 · {day:%m-%d}")
+        self.records = None
+        self.detail.configure(text="")
+        self._display_today(())
+
+    def set_records(self, records: tuple[earnings.SettledEarning, ...] | None):
+        if records is None:
+            self.caption.configure(text="暂无法读取收益记录")
+        elif records != self.records:
+            self.records = records
+            self._display_today(records)
+        else:
+            self.caption.configure(text=f"{len(records)} 次结算" if records else "暂无今日记录")
+
+    def _display_today(self, records: tuple[earnings.SettledEarning, ...]):
+        groups: dict[str, list[int | None]] = {}
+        history = []
+        for record in records:
+            label = self.task_names.get(record.task_key, record.task)
+            groups.setdefault(label, []).append(record.delta)
+            amount = "待确认" if record.delta is None else f"{record.delta:+,}"
+            tag = "unconfirmed" if record.delta is None else "gain" if record.delta > 0 else ""
+            history.append((record.id, (record.finished_at.strftime("%H:%M:%S"), label, amount), tag))
+
+        total = 0
+        totals = []
+        for label, deltas in groups.items():
+            confirmed = [delta for delta in deltas if delta is not None]
+            coins = sum(max(0, delta) for delta in confirmed)
+            total += coins
+            tag = "unconfirmed" if not confirmed else "gain" if coins > 0 else ""
+            amount = f"{coins:+,}" if confirmed else "待确认"
+            totals.append((coins, label, (label, len(deltas), amount), tag))
+        totals.sort(key=lambda item: (-item[0], item[1]))
+        self.amount.configure(text=f"{total:,}")
+        self.caption.configure(text=f"{len(records)} 次结算" if records else "暂无今日记录")
+        self._fill_table(self.totals, [(label, cells, tag) for _, label, cells, tag in totals])
+        self._fill_table(self.history, history)
+
+    def show_live(self, live: LiveCoins | None) -> None:
+        self.detail.configure(text=live.text() if live is not None and live.day == self.day else "")
+
+
+class TaskTooltip:
+    def __init__(self, button: ttk.Button, text: str):
+        self.button = button
+        self.text = text
+        self.pending: str | None = None
+        self.window: tk.Toplevel | None = None
+        button.bind("<Enter>", self._schedule, add="+")
+        for event in ("<Leave>", "<ButtonPress>", "<MouseWheel>", "<Unmap>", "<Destroy>"):
+            button.bind(event, self._hide, add="+")
+
+    def _schedule(self, _event):
+        self._hide()
+        self.pending = self.button.after(450, self._show)
+
+    def _show(self):
+        self.pending = None
+        if not self.button.winfo_viewable():
+            return
+        owner = self.button.winfo_toplevel()
+        tooltip = self.window = tk.Toplevel(owner)
+        tooltip.withdraw()
+        tooltip.overrideredirect(True)
+        tooltip.attributes("-topmost", True)
+        label = tk.Label(tooltip, text=self.text, wraplength=280, justify="left",
+                         background="#f5f8fc", foreground="#26394d", relief="solid",
+                         borderwidth=1, padx=8, pady=5)
+        label.pack()
+        width, height = label.winfo_reqwidth(), label.winfo_reqheight()
+        x = min(self.button.winfo_rootx(), owner.winfo_rootx() + owner.winfo_width() - width)
+        top = self.button.winfo_rooty()
+        y = top + self.button.winfo_height() + 5
+        if y + height > owner.winfo_rooty() + owner.winfo_height():
+            y = top - height - 5
+        tooltip.geometry(f"+{max(owner.winfo_rootx(), x)}+{y}")
+        tooltip.deiconify()
+
+    def _hide(self, _event=None):
+        if self.pending is not None:
+            self.button.after_cancel(self.pending)
+            self.pending = None
+        if self.window is not None:
+            self.window.destroy()
+            self.window = None
+
+
+# --------------------------------------------------------------------------- 主界面
+
+class App:
+    def __init__(self):
+        self.root = tk.Tk()
+        self.root.withdraw()
+        self.root.title(APP_TITLE)
+        self.root.resizable(True, True)
+        saved = window_layout.Placement.read(self._read_gui_state().get("window"))
+        self._display = (window_layout.get_display(near=saved.bounds if saved else None)
+                         or self._fallback_display())
+        self._normal_window = saved
+        self._last_window_state = "withdrawn"
+        self._body_orientation = ""
+        self._toolbar_layout = None
+
+        self.mirror = None
+        self.mirror_kind = tk.StringVar(value="未连接")
+        self.device_var = tk.StringVar()
+        self.serial: str | None = None
+        self.jobs: dict[str | None, DeviceJob] = {}
+        self.log_queue: queue.Queue[JobOutput | LogStorageUpdate] = queue.Queue()
+        self._alerts: deque[tuple[alerts.Alert, str]] = deque()
+        self._alert_scheduled = False
+        self.log_device_var = tk.StringVar(value=CONSOLE_LOG)
+        self.log_views: dict[str | None, tk.Text] = {}
+        self.visible_log_device: str | None = None
+        self.log_size = tk.StringVar(value="Logs 计算中…")
+        self._scanning_logs = False
+        self.coin_panels: dict[str, CoinPanel] = {}
+        self.live_coins: dict[tuple[str | None, str], LiveCoins] = {}
+        self._last_reconnect = 0.0
+        self._embed_fails = 0
+        self._mirror_gen = 0
+        self._busy_until = 0.0
+        self._poll_only: set[str] = set()
+        self.multi_view = False
+        self.online_devices: list[str] = []
+        self._connecting_wireless = False
+        self._preferred_wireless: str | None = None
+        self.extras: dict[str, tuple[tk.Frame, PollMirror]] = {}
+        self._layout_key: tuple[str | None, ...] | None = None
+
+        self.root.tk.call("tk", "scaling", self._display.dpi / 72.0)
+        self._log_font = tkfont.Font(root=self.root, family="Consolas", size=9)
+        self._heading_font = tkfont.Font(root=self.root, family="Segoe UI", size=10, weight="bold")
+        self._coin_font = tkfont.Font(root=self.root, family="Segoe UI", size=18, weight="bold")
+        self._build()
+        self._place_window(saved)
+        self.root.bind("<Configure>", self._on_window_configure, add="+")
+        self._tick_log()
+        self._tick_earnings()
+        self._tick_log_storage()
+        self.append_log(f"目录   : {BASE}")
+        self.append_log(f"adb    : {ADB or '未找到'}")
+        self.append_log(f"scrcpy : {SCRCPY or '未找到'}")
+        self.append_log(f"python : {PYTHON}")
+        self.append_log("提示：在顶部选择任务设备。运行日志可切换设备查看。")
+        self.root.after(250, self.refresh_devices)
+        self.root.after(5000, self._guard_mirror)
+        self.root.after(650, self._watch_display)
+        self.root.protocol("WM_DELETE_WINDOW", self._on_close)
+
+    # ---- 布局
+    def _fallback_display(self) -> window_layout.Display:
+        return window_layout.Display(window_layout.Bounds(
+            0, 0, self.root.winfo_screenwidth(), self.root.winfo_screenheight(),
+        ))
+
+    def _set_window_limits(self, frame: tuple[int, int]):
+        area = self._display.work
+        self.root.minsize(max(1, min(area.width - frame[0], self._display.pixels(window_layout.MIN_CLIENT[0]))),
+                          max(1, min(area.height - frame[1], self._display.pixels(window_layout.MIN_CLIENT[1]))))
+
+    def _place_window(self, saved: window_layout.Placement | None):
+        self.root.update_idletasks()
+        self._hwnd = int(self.root.wm_frame(), 0)
+        frame = window_layout.frame_size(self._hwnd, self._display)
+        self._set_window_limits(frame)
+        position = window_layout.initial_bounds(self._display, frame, saved)
+        self.root.geometry(f"{max(1, position.width - frame[0])}x{max(1, position.height - frame[1])}")
+        self.root.update_idletasks()
+        window_layout.set_bounds(self._hwnd, position)
+        self.root.deiconify()
+        self.root.update_idletasks()
+        self._fit_window_to_display()
+        self._remember_window()
+        if saved is not None and saved.maximized:
+            self.root.state("zoomed")
+
+    def _watch_display(self):
+        state = self.root.state()
+        if state not in ("iconic", "withdrawn") and not (user32.GetAsyncKeyState(1) & 0x8000):
+            display = window_layout.get_display(self._hwnd)
+            if display is not None and (display != self._display
+                                        or state == "normal" and self._last_window_state == "zoomed"):
+                dpi_changed = display.dpi != self._display.dpi
+                self._display = display
+                if dpi_changed:
+                    self.root.tk.call("tk", "scaling", display.dpi / 72.0)
+                    for name in tkfont.names(self.root):
+                        font = tkfont.nametofont(name, self.root)
+                        font.configure(size=font.cget("size"))
+                    self._sync_theme_sizes()
+                    self._layout_toolbar()
+                    self._layout_body(update_limits=True)
+                    for panel in self.coin_panels.values():
+                        panel.resize_columns(display)
+                self._set_window_limits(window_layout.frame_size(self._hwnd, display))
+                if state == "normal":
+                    self._fit_window_to_display()
+            self._remember_window()
+            self._last_window_state = state
+        self.root.after(650, self._watch_display)
+
+    def _fit_window_to_display(self):
+        bounds = window_layout.get_bounds(self._hwnd)
+        if bounds is not None and (fitted := bounds.fit(self._display.work)) != bounds:
+            window_layout.set_bounds(self._hwnd, fitted)
+
+    def _remember_window(self):
+        if self.root.state() == "normal" and (bounds := window_layout.get_bounds(self._hwnd)) is not None:
+            self._normal_window = window_layout.Placement(bounds, self._display.dpi)
+
+    def _on_window_configure(self, event):
+        if event.widget is self.root:
+            self._remember_window()
+
+    def _sync_theme_sizes(self):
+        style = ttk.Style(self.root)
+        style.configure("Coin.Treeview", rowheight=tkfont.nametofont("TkDefaultFont").metrics("linespace") + 6)
+        style.configure("Coin.Amount.TLabel", font=self._coin_font, foreground="#0e694f")
+        style.configure("Automation.TButton", font=self._heading_font)
+        if hasattr(self, "_activity"):
+            pixel = self._display.pixels
+            self._body.configure(sashwidth=max(4, pixel(6)))
+            self._activity.configure(sashwidth=max(4, pixel(6)))
+            self._activity.paneconfigure(self._tasks_notebook, minsize=pixel(115))
+            self._activity.paneconfigure(self._log_area, minsize=pixel(135), height=pixel(215))
+
+    def _build(self):
+        style = ttk.Style()
+        try:
+            style.theme_use("vista")
+        except Exception:
+            pass
+        self._sync_theme_sizes()
+        style.configure("Automation.TFrame", background="#e6eef6")
+        style.configure("Automation.TLabel", background="#e6eef6", foreground="#173654")
+
+        top = ttk.Frame(self.root, padding=(10, 8))
+        top.pack(fill="x")
+        self._toolbar = toolbar = ttk.Frame(top)
+        toolbar.pack(fill="x")
+        toolbar.columnconfigure(1, weight=1)
+        self._connect_label = ttk.Label(toolbar, text="连接设备")
+        self._connect_label.grid(row=0, column=0, sticky="w")
+        self.device_box = ttk.Combobox(toolbar, textvariable=self.device_var, width=16, state="readonly")
+        self.device_box.grid(row=0, column=1, sticky="ew", padx=6)
+        self.device_box.bind("<<ComboboxSelected>>", self._on_device_selected)
+        self._connections = connections = ttk.Frame(toolbar)
+        self.multi_btn = ttk.Button(connections, text="多设备投屏", command=self.toggle_multi_view)
+        self.wireless_button = ttk.Button(connections, text="无线连接", command=self.connect_wireless)
+        self._connect_buttons = (
+            ttk.Button(connections, text="刷新设备", command=self.refresh_devices),
+            ttk.Button(connections, text="重连投屏", command=self.reconnect),
+            ttk.Button(connections, text="独立窗口投屏", command=self.open_standalone),
+            self.multi_btn, self.wireless_button,
+        )
+        self._navigation_label = ttk.Label(toolbar, text="操控设备")
+        self._navigation = navigation = ttk.Frame(toolbar)
+        ttk.Button(navigation, text="主页", command=lambda: self.key(3)).pack(side="left", padx=(0, 6))
+        ttk.Button(navigation, text="返回", command=lambda: self.key(4)).pack(side="left")
+        ttk.Label(navigation, textvariable=self.mirror_kind, foreground="#666", width=1,
+                  anchor="w").pack(side="left", fill="x", expand=True, padx=(12, 0))
+
+        toolbar.bind("<Configure>", lambda _event: self._layout_toolbar())
+        self._layout_toolbar()
+
+        background = style.lookup("TFrame", "background") or self.root.cget("bg")
+        self._body = body = tk.PanedWindow(self.root, orient="horizontal", bg=background,
+                                         borderwidth=0, sashwidth=6, sashrelief="flat")
+        body.pack(fill="both", expand=True, padx=10, pady=(0, 8))
+
+        self._mirror_pane = left = ttk.Frame(body)
+        self._right_pane = right = ttk.Frame(body)
+        body.add(left, stretch="always")
+        body.add(right, width=self._display.pixels(375), stretch="always")
+        body.bind("<Configure>", lambda _event: self._layout_body())
+
+        self.mirror_area = tk.Frame(left, bg="black", highlightthickness=0)
+        self.mirror_area.pack(fill="both", expand=True)
+        self.video_grid = tk.Frame(self.mirror_area, bg="black")
+        self.video_grid.pack(fill="both", expand=True)
+        self.primary_tile = tk.Frame(self.video_grid, bg="black")
+        self.primary_label = ttk.Label(self.primary_tile, anchor="center")
+        self.stage = tk.Frame(self.primary_tile, bg="black")
+        self.stage.pack(fill="both", expand=True)
+        self.stage.bind("<Configure>", lambda _e: self._resize_mirror())
+        self.canvas = tk.Canvas(self.stage, bg="black", highlightthickness=0)
+        self.canvas.pack(fill="both", expand=True)
+        self._sync_video_layout()
+
+        self._activity = activity = tk.PanedWindow(right, orient="vertical", bg=background,
+                                                  borderwidth=0, sashwidth=6, sashrelief="flat")
+        activity.pack(fill="both", expand=True)
+        self._tasks_notebook = notebook = ttk.Notebook(activity, height=self._display.pixels(405))
+        self._log_area = log_area = ttk.Frame(activity, padding=(4, 3))
+        activity.add(notebook, stretch="always")
+        activity.add(log_area, stretch="never")
+        self._sync_theme_sizes()
+        for key, name, guide, tasks in TASK_TABS:
+            tab = ttk.Frame(notebook, padding=8)
+            notebook.add(tab, text=name)
+            self._build_task_tab(tab, key, name, guide, tasks)
+
+        log_header = ttk.Frame(log_area)
+        log_header.pack(fill="x", pady=(0, 4))
+        ttk.Label(log_header, text="运行日志").pack(side="left")
+        ttk.Label(log_header, textvariable=self.log_size, foreground="#505c67").pack(side="left", padx=(8, 0))
+        self.prune_button = ttk.Button(log_header, text="清理7日前日志", command=self.prune_logs)
+        self.prune_button.pack(side="right")
+
+        selector = ttk.Frame(log_area)
+        selector.pack(fill="x", pady=(0, 4))
+        ttk.Label(selector, text="日志设备").pack(side="left", padx=(0, 6))
+        self.log_device_box = ttk.Combobox(selector, textvariable=self.log_device_var, width=16, state="readonly")
+        self.log_device_box.pack(side="left", fill="x", expand=True)
+        self.log_device_box.bind("<<ComboboxSelected>>", self._on_log_device_selected)
+
+        actions = ttk.Frame(log_area)
+        actions.pack(fill="x", pady=(0, 4))
+        for column in range(3):
+            actions.columnconfigure(column, weight=1, uniform="logs")
+        self.stop_button = ttk.Button(actions, text="停止脚本", command=self.stop_script, state="disabled")
+        self.stop_button.grid(row=0, column=0, sticky="ew", padx=(0, 4))
+        TaskTooltip(self.stop_button, "仅停止当前日志设备的任务。")
+        ttk.Button(actions, text="打开日志目录", command=self.open_logs).grid(row=0, column=1, sticky="ew", padx=(0, 4))
+        ttk.Button(actions, text="清空日志", command=self.clear_log).grid(row=0, column=2, sticky="ew")
+
+        self.log_frame = ttk.Frame(log_area)
+        self.log_frame.pack(fill="both", expand=True)
+        self.log_scroll = ttk.Scrollbar(self.log_frame, orient="vertical")
+        self.log_scroll.pack(side="right", fill="y")
+        self.log = self._log_view(None)
+        self._show_log_device(None)
+
+    def _layout_toolbar(self):
+        width = self._toolbar.winfo_width()
+        if width < 2:
+            width = self._display.pixels(window_layout.PREFERRED_CLIENT[0])
+        widths = [button.winfo_reqwidth() + 6 for button in self._connect_buttons]
+        inline = width >= sum(widths) + self._connect_label.winfo_reqwidth() + self._display.pixels(152)
+        positions = []
+        row = column = used = 0
+        for size in widths:
+            if not inline and used and used + size > width:
+                row, column, used = row + 1, 0, 0
+            positions.append((row, column))
+            column += 1
+            used += size
+        signature = (inline, positions)
+        if signature == self._toolbar_layout:
+            return
+        self._toolbar_layout = signature
+        self._connections.grid(row=0 if inline else 1, column=2 if inline else 0,
+                               columnspan=1 if inline else 3, sticky="w", pady=0 if inline else (4, 0))
+        nav_row = 1 if inline else 2
+        self._navigation_label.grid(row=nav_row, column=0, sticky="w", pady=(4, 0))
+        self._navigation.grid(row=nav_row, column=1, columnspan=2, sticky="ew", padx=(6, 0), pady=(4, 0))
+        for button, (row, column) in zip(self._connect_buttons, positions):
+            button.grid(row=row, column=column, sticky="w", padx=(0, 6), pady=(0, 2) if not inline else 0)
+
+    def _layout_body(self, *, update_limits: bool = False):
+        width, height = self._body.winfo_width(), self._body.winfo_height()
+        if width < 2 or height < 2:
+            return
+        pixel = self._display.pixels
+        direction = "vertical" if width < pixel(740) else "horizontal"
+        changed = direction != self._body_orientation
+        if changed or update_limits:
+            self._body_orientation = direction
+            self._body.configure(orient=direction)
+            if direction == "vertical":
+                mirror_height = max(pixel(64), min(pixel(230), round(height * .34), height - pixel(270)))
+                self._body.paneconfigure(self._mirror_pane, minsize=pixel(64), width=0, height=mirror_height)
+                self._body.paneconfigure(self._right_pane, minsize=pixel(240), width=0,
+                                         height=max(1, height - mirror_height - pixel(6)))
+            else:
+                panel_width = max(pixel(345), round(width * .38))
+                self._body.paneconfigure(self._mirror_pane, minsize=pixel(170), height=0,
+                                         width=max(1, width - panel_width - pixel(6)))
+                self._body.paneconfigure(self._right_pane, minsize=pixel(298), height=0, width=panel_width)
+        if direction == "vertical":
+            self._body.after_idle(self._keep_stacked_controls_visible)
+
+    def _keep_stacked_controls_visible(self):
+        if self._body_orientation != "vertical":
+            return
+        pixel = self._display.pixels
+        limit = max(pixel(64), self._body.winfo_height() - pixel(270) - int(self._body.cget("sashwidth")))
+        if self._body.sash_coord(0)[1] > limit:
+            self._body.sash_place(0, 0, limit)
+
+    def _build_task_tab(self, tab, key, name, guide, tasks):
+        background = ttk.Style().lookup("TFrame", "background") or self.root.cget("bg")
+        canvas = tk.Canvas(tab, width=self._display.pixels(295), height=150, borderwidth=0,
+                           highlightthickness=0, background=background)
+        scroll = ttk.Scrollbar(tab, orient="vertical", command=canvas.yview)
+        canvas.configure(yscrollcommand=scroll.set)
+        scroll.pack(side="right", fill="y")
+        canvas.pack(side="left", fill="both", expand=True)
+        content = ttk.Frame(canvas)
+        window = canvas.create_window(0, 0, anchor="nw", window=content)
+        self.coin_panels[key] = CoinPanel(content, tasks)
+        self.coin_panels[key].resize_columns(self._display)
+        self.coin_panels[key].pack(fill="x", pady=(0, 6))
+
+        toolbar = ttk.Frame(content)
+        toolbar.pack(fill="x", pady=(0, 5))
+        rules = SEARCH_RULES if key == "kuaishou" else TASK_RULES
+        rule_button = ttk.Button(toolbar, text="规则", width=7, command=lambda: messagebox.showinfo(
+            f"{name}规则", f"{guide}\n\n{rules}", parent=self.root,
+        ))
+        rule_button.pack(side="right", padx=(6, 0))
+        summary = ttk.Label(toolbar, text=guide, wraplength=220, justify="left", foreground="#405166")
+        summary.pack(side="left", fill="x", expand=True)
+        summary.bind("<Configure>", lambda event: summary.configure(wraplength=max(60, event.width)))
+
+        focusable = [rule_button]
+        if key in AUTOMATION_TASKS:
+            auto_task, sequence = AUTOMATION_TASKS[key]
+            automation = ttk.Frame(content, padding=(7, 5), style="Automation.TFrame")
+            automation.pack(fill="x", pady=(0, 6))
+            button = ttk.Button(automation, text=auto_task.label, style="Automation.TButton",
+                                command=lambda: self._select_task(key, name, auto_task))
+            button.pack(side="left", padx=(0, 9))
+            focusable.append(button)
+            TaskTooltip(button, auto_task.detail)
+            order = ttk.Label(automation, text=sequence, style="Automation.TLabel",
+                              wraplength=240, justify="left")
+            order.pack(side="left", fill="x", expand=True)
+            order.bind("<Configure>", lambda event: order.configure(wraplength=max(70, event.width)))
+
+        grid = ttk.Frame(content)
+        grid.pack(fill="x")
+        grid.columnconfigure((0, 1), weight=1, uniform="tasks")
+        buttons = []
+        button_font = tkfont.nametofont("TkDefaultFont", self.root)
+
+        def resize(event):
+            canvas.itemconfigure(window, width=event.width)
+            columns = 2 if event.width >= self._display.pixels(266) else 1
+            grid.columnconfigure(1, weight=1 if columns == 2 else 0, uniform="tasks" if columns == 2 else "")
+            text_width = max(16, event.width // columns - self._display.pixels(22))
+            for index, (button, title) in enumerate(buttons):
+                button.grid_configure(row=index // columns, column=index % columns)
+                rows, row = [], ""
+                for char in title:
+                    if row and button_font.measure(row + char) > text_width:
+                        rows.append(row)
+                        row = ""
+                    row += char
+                button.configure(text="\n".join((*rows, row)))
+
+        def wheel(event):
+            if canvas.yview() != (0.0, 1.0):
+                canvas.yview_scroll(-int(event.delta / 120), "units")
+            return "break"
+
+        canvas.bind("<Configure>", resize)
+        content.bind("<Configure>", lambda _event: canvas.configure(scrollregion=canvas.bbox(window)))
+        for index, task in enumerate(tasks):
+            button = ttk.Button(grid, text=task.label, width=1,
+                                command=lambda item=task: self._select_task(key, name, item))
+            button.grid(row=index // 2, column=index % 2, sticky="nsew", padx=2, pady=3, ipady=4)
+            buttons.append((button, task.label))
+            TaskTooltip(button, task.detail)
+            focusable.append(button)
+        canvas.bind("<MouseWheel>", wheel)
+        pending = [content]
+        while pending:
+            child = pending.pop()
+            if not isinstance(child, (ttk.Treeview, ttk.Scrollbar)):
+                child.bind("<MouseWheel>", wheel, add="+")
+                pending.extend(child.winfo_children())
+        for button in focusable:
+            button.bind("<FocusIn>", lambda _event, item=button: self._reveal_task(canvas, content, item))
+
+    @staticmethod
+    def _reveal_task(canvas, content, button):
+        top = canvas.canvasy(0)
+        end = top + canvas.winfo_height()
+        y = button.winfo_rooty() - content.winfo_rooty()
+        if y < top or y + button.winfo_height() > end:
+            canvas.yview_moveto(y / max(1, content.winfo_height()))
+
+    def _select_task(self, key: str, name: str, task: ConsoleTask):
+        if task.key is None:
+            messagebox.showinfo(task.label, task.detail, parent=self.root)
+            return
+        argv = (*TASK_COMMANDS[key], task.key)
+        if key == "kuaishou":
+            argv += ("--minutes", "0")
+        self.run_cmd(argv, f"{name}·{task.label}", task_label=task.label)
+
+    # ---- 设备 / 投屏
+    def connect_wireless(self):
+        if self._connecting_wireless:
+            return
+        endpoint = WirelessDialog(self.root, self._load_saved_serial()).result
+        if endpoint is None:
+            return
+
+        self._connecting_wireless = True
+        self.wireless_button.state(["disabled"])
+        self.set_status(f"正在连接无线设备 {endpoint}…")
+
+        def work():
+            connected, detail = connect_wireless_device(endpoint)
+            self.root.after(0, lambda: self._wireless_finished(endpoint, connected, detail))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _wireless_finished(self, endpoint: str, connected: bool, detail: str):
+        self._connecting_wireless = False
+        self.wireless_button.state(["!disabled"])
+        if connected:
+            self._preferred_wireless = endpoint
+            self._save_serial(endpoint)
+            self.append_log(f"[无线连接] 设备已上线：{endpoint}")
+            self.append_log("[无线连接] 设备已上线", device=endpoint)
+        else:
+            self.append_log(f"[无线连接] {endpoint}：{detail}")
+            messagebox.showerror("无线连接失败", detail, parent=self.root)
+        self.refresh_devices()
+
+    def refresh_devices(self):
+        if getattr(self, "_refreshing", False) or self._connecting_wireless:
+            return
+        self._refreshing = True
+
+        def work():
+            items = device_report()
+            self.root.after(0, lambda: self._apply_devices(items))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _apply_devices(self, items):
+        self._refreshing = False
+        if self._connecting_wireless:
+            return
+        if items is None:
+            if self.mirror is None:
+                self.set_status("暂时无法读取 ADB 设备列表，稍后重试")
+            return
+        devices = [serial for serial, state in items if state == "device"]
+        pending = [f"{serial}({state})" for serial, state in items if state != "device"]
+        self.online_devices = devices
+        self.device_box["values"] = devices
+        self._refresh_log_choices()
+        if self._preferred_wireless in devices:
+            self.device_var.set(self._preferred_wireless)
+            self._preferred_wireless = None
+        elif devices and self.device_var.get() not in devices:
+            # 多设备时保留当前选择；没有选择时用上次用过的设备
+            if self.serial in devices:
+                self.device_var.set(self.serial)
+            else:
+                saved = self._load_saved_serial()
+                chosen = saved if saved in devices else devices[0]
+                self.device_var.set(chosen)
+                self.append_log(f"自动选择设备：{chosen}" + ("（上次使用）" if chosen == saved else ""))
+        if not devices:
+            if self.mirror is not None:
+                self._mirror_gen += 1
+                self.stop_mirror()
+            self._sync_video_layout()
+            hint = "、".join(pending) if pending else "无设备"
+            if self.serial:
+                self.set_status(f"等待设备上线（{hint}）")
+            else:
+                self.set_status(f"没有可用设备：{hint}。已配对的手机可点「无线连接」。")
+            return
+        if self.serial != self.device_var.get() or self.mirror is None:
+            self.reconnect()
+        else:
+            self._sync_video_layout()
+            self._guard_once()
+
+    def _guard_mirror(self):
+        self.refresh_devices()
+        self.root.after(5000, self._guard_mirror)
+
+    def _guard_once(self):
+        """看门狗：设备在线但主投屏退出或长时间没有画面时重连。"""
+        try:
+            if self.serial not in self.online_devices or time.monotonic() < self._busy_until:
+                return
+            dead = self.mirror is None
+            if isinstance(self.mirror, ScrcpyMirror):
+                proc = self.mirror.proc
+                dead = proc is None or proc.poll() is not None
+            elif isinstance(self.mirror, PollMirror):
+                # 截图轮询超过 12 秒没画面，再试着恢复内嵌投屏
+                dead = time.monotonic() - self.mirror.last_frame > 12
+                if dead:
+                    self._embed_fails = 0
+            if dead and time.monotonic() - self._last_reconnect > 8:
+                self._last_reconnect = time.monotonic()
+                self.reconnect()
+        except Exception:
+            pass
+
+    def _state_path(self) -> Path:
+        return BASE / "logs" / "gui-state.json"
+
+    def _read_gui_state(self) -> dict:
+        try:
+            data = json.loads(self._state_path().read_text(encoding="utf-8-sig"))
+            return data if isinstance(data, dict) else {}
+        except (OSError, ValueError):
+            return {}
+
+    def _write_gui_state(self, **values) -> None:
+        path = self._state_path()
+        temp = path.with_name(f".gui-state-{os.getpid()}.tmp")
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            temp.write_text(json.dumps({**self._read_gui_state(), **values}, ensure_ascii=False), encoding="utf-8")
+            temp.replace(path)
+        except OSError:
+            pass
+
+    def _load_saved_serial(self) -> str:
+        return str(self._read_gui_state().get("serial") or "")
+
+    def _save_serial(self, serial: str) -> None:
+        self._write_gui_state(serial=serial)
+
+    def _on_device_selected(self, _event=None):
+        serial = self.device_var.get().strip()
+        self._save_serial(serial)
+        self._show_log_device(serial)
+        self._show_device_earnings()
+        self.reconnect()
+
+    def _choose_device(self, serial: str):
+        if serial in self.online_devices:
+            self.device_var.set(serial)
+            self._on_device_selected()
+
+    def reconnect(self):
+        serial = self.device_var.get().strip()
+        if serial not in self.online_devices:
+            return
+        self._mirror_gen += 1
+        gen = self._mirror_gen
+        self._busy_until = time.monotonic() + 6
+        self.stop_mirror()
+        changed = serial != self.serial
+        if changed:
+            self._embed_fails = 0
+        self.serial = serial
+        self._sync_video_layout()
+        self.canvas.pack_forget()
+        if changed:
+            self._show_log_device(serial)
+            self._show_device_earnings()
+        if serial in self._poll_only:
+            self.set_status("该设备 scrcpy 不稳定，改用截图轮询")
+            self._start_poll(serial, gen)
+            return
+        self.set_status("正在启动投屏…")
+
+        def fallback(reason: str):
+            # 回调来自后台线程，切回主线程再动 UI
+            self.root.after(0, lambda: self._on_embed_fail(serial, gen, reason))
+
+        self.root.update_idletasks()
+        host_hwnd = self.stage.winfo_id()
+        self.mirror = ScrcpyMirror(self, host_hwnd, serial, fallback)
+        self.mirror.start()
+
+    def _on_embed_fail(self, serial: str, gen: int, reason: str):
+        if self.serial != serial or gen != self._mirror_gen:
+            return
+        self._embed_fails += 1
+        crashed = "code" in reason and "code 0" not in reason
+        if crashed:
+            # 某些机型（例如 Android 8 的 S8）内嵌会直接崩溃，改用轮询，避免反复黑屏
+            self._poll_only.add(serial)
+            self.set_status("该设备 scrcpy 连不上，已切换为截图轮询")
+            self._start_poll(serial, gen)
+            return
+        if self._embed_fails <= 2:
+            # 多半是另一台设备接入导致 adb 重启，隔几秒重试内嵌
+            self.set_status(f"投屏中断（{reason}），5 秒后重试…")
+            self.root.after(5000,
+                            lambda: self.serial == serial and gen == self._mirror_gen and self.reconnect())
+            return
+        self.set_status(f"scrcpy 内嵌失败（{reason}），改用截图轮询")
+        self._start_poll(serial, gen)
+
+    def _start_poll(self, serial: str, gen: int):
+        if gen != self._mirror_gen:
+            return
+        self.stop_mirror()
+        self.canvas.pack(fill="both", expand=True)
+        self.mirror = PollMirror(self, self.canvas, serial, lambda r: None)
+        self.mirror.start()
+        self.set_status("截图轮询投屏（约 3 帧/秒，可点击操作）")
+
+    def _sync_video_layout(self):
+        """等分画面区域，并保留设备未变的投屏。"""
+        show_devices = self.multi_view and self.serial in self.online_devices
+        primary = self.serial if show_devices else None
+        extras = []
+        if show_devices:
+            extras = [serial for serial in self.online_devices if serial != primary][:3]
+        layout_key = (primary, *extras)
+        if layout_key == self._layout_key:
+            return
+
+        for serial in list(self.extras):
+            if serial not in extras:
+                tile, mirror = self.extras.pop(serial)
+                mirror.stop()
+                tile.destroy()
+        if primary:
+            self.primary_label.configure(text=f"{primary} · 任务设备")
+            self.primary_label.pack(fill="x", before=self.stage)
+        else:
+            self.primary_label.pack_forget()
+
+        tiles = [self.primary_tile]
+        for serial in extras:
+            if serial not in self.extras:
+                tile = tk.Frame(self.video_grid, bg="black")
+                ttk.Button(tile, text=f"{serial} · 选为任务设备",
+                           command=lambda device=serial: self._choose_device(device)).pack(fill="x")
+                canvas = tk.Canvas(tile, bg="black", highlightthickness=0)
+                canvas.pack(fill="both", expand=True)
+                mirror = PollMirror(self, canvas, serial, lambda _r: None)
+                mirror.start()
+                self.extras[serial] = (tile, mirror)
+            tiles.append(self.extras[serial][0])
+
+        cols = 2 if len(tiles) > 1 else 1
+        rows = (len(tiles) + cols - 1) // cols
+        for index in range(2):
+            self.video_grid.rowconfigure(index, weight=int(index < rows),
+                                         uniform="tile" if index < rows else "")
+            self.video_grid.columnconfigure(index, weight=int(index < cols),
+                                            uniform="tile" if index < cols else "")
+        for index, tile in enumerate(tiles):
+            row, col = divmod(index, cols)
+            tile.grid(row=row, column=col, sticky="nsew", padx=1, pady=1)
+        self._layout_key = layout_key
+
+    def toggle_multi_view(self):
+        self.multi_view = not self.multi_view
+        self.multi_btn.configure(text="关闭多设备" if self.multi_view else "多设备投屏")
+        self._sync_video_layout()
+
+    def _resize_mirror(self):
+        if isinstance(self.mirror, ScrcpyMirror):
+            self.mirror.resize()
+
+    def stop_mirror(self):
+        if self.mirror:
+            try:
+                self.mirror.stop()
+            except Exception:
+                pass
+            self.mirror = None
+
+    def open_standalone(self):
+        serial = self.serial or self.device_var.get().strip()
+        if not serial:
+            messagebox.showwarning(APP_TITLE, "还没有选择设备")
+            return
+        exe = SCRCPY or "scrcpy"
+        self._spawn_console([exe, "-s", serial, "--stay-awake"], title="scrcpy")
+
+    def key(self, code: int):
+        serial = self.serial or self.device_var.get().strip()
+        if not serial:
+            return
+        threading.Thread(target=lambda: adb_run(["shell", "input", "keyevent", str(code)],
+                                                serial, timeout=8), daemon=True).start()
+
+    def set_status(self, text: str):
+        self.mirror_kind.set(text)
+
+    # ---- 脚本
+    def run_cmd(self, argv, label: str = "", *, task_label: str | None = None):
+        """设备独享一个脚本进程，输出按设备归档到界面。"""
+        serial = self.device_var.get().strip()
+        if serial not in self.online_devices:
+            if task_label is not None:
+                messagebox.showwarning(APP_TITLE, "请先选择一台在线的任务设备。", parent=self.root)
+                return
+            serial = None
+        current = self.jobs.get(serial)
+        if current and current.process.poll() is None:
+            if not messagebox.askyesno(APP_TITLE, "此设备已有脚本在运行。停止它，再启动新任务？", parent=self.root):
+                return
+            if not self._stop_job(serial):
+                return
+
+        cmd = [PYTHON, str(SCRIPTS / argv[0])] + [str(a) for a in argv[1:]]
+        env = child_env()
+        env[alerts.GUI_EVENTS] = "1"
+        app_key = SCRIPT_APPS.get(Path(argv[0]).name)
+        if app_key is not None:
+            env["DROIDFLEET_GUI_COIN_EVENTS"] = "1"
+            env.pop("DROIDFLEET_LOG_FILE", None)
+        if serial:
+            env["ADB_SERIAL"] = serial
+            env["ANDROID_SERIAL"] = serial
+        self._drain_log(self.log_queue.qsize())
+        self._show_log_device(serial)
+        self.append_log(f"━━  {label or '运行任务'}  ━━", tag="task", device=serial)
+        try:
+            process = subprocess.Popen(
+                cmd, cwd=str(BASE), env=env, stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace",
+                bufsize=1, creationflags=CREATE_NO_WINDOW,
+            )
+        except OSError as error:
+            self.append_log(f"启动失败：{error}", device=serial)
+            return
+        self.jobs[serial] = DeviceJob(process, app_key)
+        if app_key is not None and task_label is not None:
+            self.live_coins[serial, app_key] = LiveCoins(task_label, date.today())
+            self._show_device_earnings()
+        self._update_stop_button()
+        threading.Thread(target=self._pump, args=(process, serial), daemon=True).start()
+
+    def _pump(self, proc: subprocess.Popen, serial: str | None):
+        def enqueue(entry: LogHeading | CoinUpdate | alerts.Alert | str | None):
+            self.log_queue.put(JobOutput(serial, proc.pid, entry))
+
+        assert proc.stdout is not None
+        task_seen = False
+        with proc.stdout:
+            for line in proc.stdout:
+                text = line.rstrip("\r\n")
+                if text.startswith(COIN_EVENT_PREFIX):
+                    earning = read_earning(text.removeprefix(COIN_EVENT_PREFIX))
+                    if earning is not None:
+                        enqueue(earning)
+                    continue
+                if text.startswith(alerts.PREFIX):
+                    event = alerts.read(text.removeprefix(alerts.PREFIX))
+                    if event is not None:
+                        enqueue(event)
+                    continue
+                fields = text.split(" | ", 4)
+                if len(fields) >= 4 and fields[3] == "开始前金币":
+                    if task_seen:
+                        enqueue(LogHeading(f"{fields[1]}·{fields[2]}"))
+                    task_seen = True
+                enqueue(text)
+        code = proc.wait()
+        enqueue(f"[退出码 {code}]")
+        enqueue(None)
+
+    def stop_script(self):
+        self._stop_job(self.visible_log_device)
+
+    def _stop_job(self, serial: str | None) -> bool:
+        job = self.jobs.get(serial)
+        if job is None or job.process.poll() is not None:
+            return True
+        proc = job.process
+        try:
+            try:
+                result = subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)],
+                                        capture_output=True, creationflags=CREATE_NO_WINDOW, timeout=4)
+                terminated = result.returncode == 0
+            except OSError:
+                terminated = False
+            if not terminated and proc.poll() is None:
+                proc.kill()
+            proc.wait(timeout=2)
+        except (OSError, subprocess.TimeoutExpired) as error:
+            if proc.poll() is None:
+                self.append_log(f"[停止失败] {error}", device=serial)
+                return False
+        self.append_log("[停止] 已终止此设备的脚本", device=serial)
+        self._update_stop_button()
+        return True
+
+    def _spawn_console(self, argv, title=APP_NAME):
+        workdir = str(BASE)
+        inner = subprocess.list2cmdline([str(a) for a in argv])
+        cmd = ["cmd", "/c", "start", title, "cmd", "/k", inner]
+        try:
+            subprocess.Popen(cmd, cwd=workdir, env=child_env(), creationflags=CREATE_NO_WINDOW)
+        except Exception as error:
+            messagebox.showerror(APP_TITLE, f"打开命令行失败: {error}")
+
+    def open_logs(self):
+        try:
+            path = log_directory().resolve()
+            path.mkdir(parents=True, exist_ok=True)
+            explorer = Path(os.environ.get("WINDIR", r"C:\Windows")) / "explorer.exe"
+            subprocess.Popen([str(explorer), str(path)])
+        except (OSError, RuntimeError, ValueError) as error:
+            messagebox.showerror(APP_TITLE, f"打开日志目录失败：{error}", parent=self.root)
+
+    # ---- 日志
+    def _log_view(self, device: str | None) -> tk.Text:
+        view = self.log_views.get(device)
+        if view is None:
+            view = tk.Text(self.log_frame, width=36, height=10, wrap="word", state="disabled", font=self._log_font)
+            view.tag_configure("alert", foreground="#9c3617")
+            view.tag_configure("task", font=self._heading_font, foreground="#173654",
+                               background="#e6eef6", spacing1=6, spacing3=4)
+            self.log_views[device] = view
+        return view
+
+    def _refresh_log_choices(self):
+        values = dict.fromkeys([CONSOLE_LOG, *self.online_devices, *filter(None, self.log_views)])
+        self.log_device_box.configure(values=tuple(values))
+
+    def _show_log_device(self, device: str | None):
+        view = self._log_view(device)
+        if view is not self.log:
+            self.log.configure(yscrollcommand="")
+            self.log.pack_forget()
+            self.log = view
+        self.visible_log_device = device
+        self.log_device_var.set(device or CONSOLE_LOG)
+        self.log.configure(yscrollcommand=self.log_scroll.set)
+        self.log_scroll.configure(command=self.log.yview)
+        self.log.pack(side="left", fill="both", expand=True)
+        self._refresh_log_choices()
+        self._update_stop_button()
+
+    def _on_log_device_selected(self, _event=None):
+        value = self.log_device_var.get()
+        self._show_log_device(None if value == CONSOLE_LOG else value)
+
+    def _update_stop_button(self):
+        job = self.jobs.get(self.visible_log_device)
+        self.stop_button.state(["!disabled"] if job and job.process.poll() is None else ["disabled"])
+
+    def append_log(self, text: str, *, tag: str = "", device: str | None = None):
+        view = self._log_view(device)
+        follow = view.yview()[1] >= 0.999
+        view.configure(state="normal")
+        view.insert("end", text + "\n", tag)
+        if follow:
+            view.see("end")
+        view.configure(state="disabled")
+
+    def clear_log(self):
+        self._drain_log(self.log_queue.qsize())
+        self.log.configure(state="normal")
+        self.log.delete("1.0", "end")
+        self.log.configure(state="disabled")
+
+    def notify_alert(self, event: alerts.Alert, *, device: str | None = None, app: str | None = None):
+        source = next((name for key, name, _guide, _tasks in TASK_TABS if key == app), "")
+        context = " · ".join(part for part in (source, device) if part)
+        self.append_log(f"[告警] {event.title}\n{event.message}", tag="alert", device=device)
+        self._alerts.append((event, context))
+        if not self._alert_scheduled:
+            self._alert_scheduled = True
+            self.root.after_idle(self._show_next_alert)
+
+    def _show_next_alert(self):
+        event, context = self._alerts.popleft()
+        try:
+            if self.root.state() == "iconic":
+                self.root.deiconify()
+            body = f"{context}\n\n{event.message}" if context else event.message
+            messagebox.showwarning(f"CoinFlow 告警 · {event.title}", body, parent=self.root)
+        finally:
+            if self._alerts:
+                self.root.after_idle(self._show_next_alert)
+            else:
+                self._alert_scheduled = False
+
+    def _drain_log(self, count: int):
+        settled = False
+        for _ in range(count):
+            try:
+                output = self.log_queue.get_nowait()
+            except queue.Empty:
+                break
+            if isinstance(output, LogStorageUpdate):
+                self._show_log_storage(output)
+            elif isinstance(output.entry, LogHeading):
+                self.append_log(f"━━  {output.entry.title}  ━━", tag="task", device=output.device)
+            elif isinstance(output.entry, alerts.Alert):
+                job = self.jobs.get(output.device)
+                if job is not None and job.process.pid == output.pid:
+                    self.notify_alert(output.entry, device=output.device, app=job.app)
+            elif isinstance(output.entry, str):
+                self.append_log(output.entry, device=output.device)
+            else:
+                settled = self._record_job_update(output) or settled
+        if settled:
+            self._refresh_earnings()
+
+    def _record_job_update(self, output: JobOutput) -> bool:
+        job = self.jobs.get(output.device)
+        if job is None or job.process.pid != output.pid:
+            return False
+        event = output.entry
+        if event is None:
+            del self.jobs[output.device]
+            self._update_stop_button()
+        if job.app is None:
+            return False
+        key = (output.device, job.app)
+        live = self.live_coins.get(key)
+        if event is None:
+            if live is not None:
+                live.running = False
+            self._show_device_earnings()
+            return False
+        if not isinstance(event, CoinUpdate) or event.at.date() != date.today():
+            return False
+        if event.scope == "start" or live is None or live.task != event.task or live.day != event.at.date():
+            live = self.live_coins[key] = LiveCoins(event.task, event.at.date())
+        if event.scope == "credit":
+            live.received += event.delta or 0
+        elif event.scope == "task":
+            live.running, live.delta = False, event.delta
+        self._show_device_earnings()
+        return event.scope == "task"
+
+    def _show_device_earnings(self):
+        serial = self.device_var.get().strip() or None
+        for app, panel in self.coin_panels.items():
+            panel.show_live(self.live_coins.get((serial, app)))
+
+    def _tick_log(self):
+        self._drain_log(200)
+        self.root.after(120, self._tick_log)
+
+    def prune_logs(self):
+        if self._scanning_logs:
+            return
+        if messagebox.askyesno("清理日志", "删除修改时间超过 7 天的日志和任务截图。保留收益数据库和设备设置。"
+                               "\n\n确定清理？", parent=self.root):
+            self._scan_log_storage(prune=True)
+
+    def _scan_log_storage(self, *, prune: bool = False):
+        if self._scanning_logs:
+            return
+        self._scanning_logs = True
+        self.prune_button.state(["disabled"])
+        if prune:
+            self.log_size.set("Logs 清理中…")
+
+        def work():
+            try:
+                directory = log_directory()
+                protected = ()
+                if prune:
+                    if directory.resolve() in {BASE.resolve(), Path.home().resolve()}:
+                        raise ValueError("请选择专用日志目录")
+                    database = earnings.database_path(base=BASE).resolve()
+                    protected = (database,)
+                result = log_storage.inspect_logs(directory, prune=prune, protected=protected)
+                update = LogStorageUpdate(result, prune)
+            except (OSError, RuleError, ValueError) as error:
+                update = LogStorageUpdate(None, prune, str(error))
+            self.log_queue.put(update)
+
+        threading.Thread(target=work, daemon=not prune).start()
+
+    def _show_log_storage(self, update: LogStorageUpdate):
+        self._scanning_logs = False
+        self.prune_button.state(["!disabled"])
+        result = update.result
+        if result is None:
+            self.log_size.set("Logs 无法读取")
+            if update.prune:
+                messagebox.showerror("清理日志失败", update.error, parent=self.root)
+            return
+        self.log_size.set(f"Logs {format_log_size(result.size)}" + ("+" if result.errors else ""))
+        if update.prune:
+            summary = f"已清理 {result.removed:,} 个文件，释放 {format_log_size(result.reclaimed)}。"
+            if result.errors:
+                summary += f"\n另有 {result.errors} 处无法访问，已跳过。"
+            self.append_log(f"[日志清理] {summary}")
+            messagebox.showinfo("清理日志", summary, parent=self.root)
+
+    def _tick_log_storage(self):
+        self._scan_log_storage()
+        self.root.after(45000, self._tick_log_storage)
+
+    def _refresh_earnings(self):
+        day = datetime.now().astimezone().date()
+        for panel in self.coin_panels.values():
+            panel.set_day(day)
+        try:
+            records = earnings.daily_earnings(earnings.database_path(base=BASE), day)
+        except (OSError, sqlite3.Error, RuleError, ValueError):
+            for panel in self.coin_panels.values():
+                panel.set_records(None)
+            return
+        grouped: dict[str, list[earnings.SettledEarning]] = {key: [] for key in self.coin_panels}
+        for record in records:
+            if record.app in grouped:
+                grouped[record.app].append(record)
+        for key, panel in self.coin_panels.items():
+            panel.set_records(tuple(grouped[key]))
+        self._show_device_earnings()
+
+    def _tick_earnings(self):
+        self._refresh_earnings()
+        self.root.after(5000, self._tick_earnings)
+
+    # ---- 退出
+    def _on_close(self):
+        active = [serial for serial, job in self.jobs.items() if job.process.poll() is None]
+        if active and not messagebox.askyesno(APP_TITLE, f"还有 {len(active)} 个脚本在运行。停止后关闭控制台？",
+                                             parent=self.root):
+            return
+        for serial in active:
+            if not self._stop_job(serial):
+                return
+        self._remember_window()
+        if self._normal_window is not None:
+            state = self.root.state()
+            maximized = state == "zoomed" or state == "iconic" and self._last_window_state == "zoomed"
+            saved = window_layout.Placement(self._normal_window.bounds, self._normal_window.dpi,
+                                            maximized)
+            self._write_gui_state(window=saved.settings())
+        self.stop_mirror()
+        for _tile, mirror in self.extras.values():
+            try:
+                mirror.stop()
+            except Exception:
+                pass
+        self.extras.clear()
+        self.root.destroy()
+
+    def run(self):
+        self.root.mainloop()
+
+
+def main() -> int:
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(2)
+    except Exception:
+        pass
+    try:
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(f"{APP_NAME}.Console")
+    except Exception:
+        pass
+    app = App()
+    if "--selftest" in sys.argv:
+        # 只列出已支持的任务，不运行手机任务。
+        def start():
+            app.run_cmd(("soda.py", "tasks"), "汽水音乐·查看任务清单")
+
+        def finish():
+            text = app.log.get("1.0", "end")
+            out = BASE / "logs" / "gui-selftest.txt"
+            out.parent.mkdir(parents=True, exist_ok=True)
+            out.write_text(text, encoding="utf-8")
+            app._on_close()
+
+        app.root.after(1200, start)
+        app.root.after(15000, finish)
+    app.run()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

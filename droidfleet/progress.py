@@ -96,18 +96,21 @@ def emit(app: str, task: str | None, action: str, *, kind: str = "progress",
     return line
 
 
-def coin_event(task: str | None, delta: int | None, *, scope: str = "credit") -> None:
+def coin_event(task: str | None, delta: int | None, *, scope: str = "credit", at: str | None = None) -> None:
     """向控制台发送已确认金额和任务边界，普通命令行仍只显示进度日志。"""
     if os.environ.get("DROIDFLEET_GUI_COIN_EVENTS") != "1" or not task:
         return
     if scope == "credit":
         if type(delta) is not int or delta <= 0:
             return
-    elif scope in {"start", "task"}:
-        delta = max(0, delta) if type(delta) is int else 0
+    elif scope == "start":
+        delta = 0
+    elif scope == "task":
+        delta = delta if type(delta) is int else None
     else:
         raise ValueError(f"未知金币事件类型：{scope}")
-    data = {"task": task, "delta": delta, "scope": scope}
+    data = {"task": task, "delta": delta, "scope": scope,
+            "at": at or datetime.now().astimezone().isoformat(timespec="milliseconds")}
     print("DROIDFLEET_COIN\t" + json.dumps(data, ensure_ascii=False), flush=True)
 
 
@@ -159,6 +162,21 @@ def _countdown(app: str, task: str | None, action: str, seconds: float, *,
 def countdown(app: str, task: str | None, action: str, timeout: float) -> AbstractContextManager[None]:
     """等待操作结束，在有较长超时上限时定时显示剩余上限。"""
     return _countdown(app, task, action, timeout)
+
+
+@contextmanager
+def pause_countdown() -> Iterator[None]:
+    """Mute the active progress timer while a separate recovery reports its status."""
+    active = getattr(_WAIT_STATE, "active", None)
+    if active is None or active[0].is_set():
+        yield
+        return
+    muted = active[0]
+    muted.set()
+    try:
+        yield
+    finally:
+        muted.clear()
 
 
 def wait(app: str, task: str | None, action: str, seconds: float) -> None:

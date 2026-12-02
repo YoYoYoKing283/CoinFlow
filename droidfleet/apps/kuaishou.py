@@ -21,10 +21,10 @@
 刮奖抽奖翻倍竞猜报名 / 签到日历睡觉 等，详见 DENY_PATTERNS。
 
 用法：
-    python3 kuaishou_rewards.py --dry-run              # 只扫描打印计划
-    python3 kuaishou_rewards.py --minutes 15           # 跑 15 分钟
-    python3 kuaishou_rewards.py --rounds 1 --minutes 5 --verbose
-    python3 kuaishou_rewards.py --only "广告|直播"      # 只跑匹配的任务
+    python3 scripts/kuaishou_rewards.py --dry-run              # 只扫描打印计划
+    python3 scripts/kuaishou_rewards.py --minutes 15           # 跑 15 分钟
+    python3 scripts/kuaishou_rewards.py --rounds 1 --minutes 5 --verbose
+    python3 scripts/kuaishou_rewards.py --only "广告|直播"      # 只跑匹配的任务
 
 输出：stdout 逐条状态 + logs/kuaishou/ 下的每次运行日志
 """
@@ -32,16 +32,17 @@
 from __future__ import annotations
 
 import argparse
+import math
 import os
 import re
 import subprocess
 import sys
 import time
 from dataclasses import dataclass
-from pathlib import Path
-from typing import List, Optional, Sequence, Tuple
+from typing import Callable, Iterator, List, Optional, Sequence, Tuple
 
-from droidfleet import earnings, log as run_log, progress, safety
+from droidfleet import earnings, log as run_log, ocr as shared_ocr, progress, safety, tasklist
+from droidfleet.device import AdbError, AdbTransportError, focused_component, is_adb_transport_failure
 from droidfleet.human import HumanProfile, Observation, confirm_stable, observe_tap, read_after_interruption
 from droidfleet.ollama import (
     RecoveryDecision, diagnose_screen, locate_exit, matches_dismissal, recover_screen, risky_dismissal,
@@ -59,6 +60,41 @@ TAP_MAX_Y = 2060            # 普通任务的点击上界
 Bounds = tuple[float, float, float, float]
 
 CENTER_TITLE = "任务中心"
+CENTER_BACK_MARKS = "〈<‹＜《«←❮"
+REWARDS_TAB_TEXTS = {"去赚钱", "去赚产"}
+COIN_HEADER_RE = re.compile(r"^金[币市]\s*[:：]\s*(\d{1,9}(?:[,，]\d{3}){0,2})(?![\d,，])")
+CASH_HEADER_RE = re.compile(r"现金\s*[:：]\s*(\d+(?:[.．·]\d{1,2})?)(?![\d.．·])")
+SEARCH_TASK = "搜索看广告"
+SEARCH_TITLE = r"(?:搜索看广告|搜索广告赚金币|选词搜索赚金币|搜索[赚得领]金[币市])"
+CHEST_BADGE_RE = re.compile(r"^[点卢]击领\d{1,7}(?:金[币市])?$")
+SEARCH_COIN_AMOUNT = r"(\d+(?:[,，]\d{3})*)"
+SEARCH_AD_TIMER_RE = re.compile(rf"([\dIl|]{{1,3}})(?:[sS]|秒)后可?(?:[领領嶺][取敢]?|取|敢){SEARCH_COIN_AMOUNT}金[币市幣]?")
+SEARCH_AD_RECEIPT_RE = re.compile(rf"(?:已)?成功[领領][取収]{SEARCH_COIN_AMOUNT}金[币市幣]")
+SEARCH_AD_PARTIAL_TIMER_RE = re.compile(r"[\dIl|]{1,3}(?:[sS]|秒)后(?:可)?(?:领|領|嶺|取|敢)")
+SEARCH_REPLAY_RE = re.compile(r"再看[0-9一二三四五六七八九Il|]+个")
+SEARCH_SAME_RECEIPT_WAIT = 7
+OPEN_TASK_ACTIONS = {
+    "连续看视频7天": {"去看视频"},
+    "刷广告视频赚金币": {"领福利"},
+    "连续刷广告得金币": {"领金币"},
+    "看广告得金币": {"领福利", "领金币"},
+    "看内容领金币": {"去观看"},
+    SEARCH_TASK: {"去搜索"},
+    "翻卡赢金币": {"去翻卡"},
+    "看短剧领金币": {"去领取", "去看剧"},
+    "到饭点领饭补": {"去领取"},
+    "看小说领金币": {"领福利", "去领取"},
+    "浏览金币商城权益兑换页面": {"去浏览"},
+    "连续签到14天得18.5元": {"查看日历"},
+    "前3天打卡得金币": {"查看日历", "去打卡", "去领取"},
+    "任务中心宝箱": {"点击领"},
+    "任务中心悬浮奖励": {"立即领取"},
+}
+OPEN_TASK_LOCAL_EXCEPTIONS = {
+    "浏览金币商城权益兑换页面": {"商城"},
+    "连续签到14天得18.5元": {"签到", "日历"},
+    "前3天打卡得金币": {"日历"},
+}
 
 ACTION_LABELS = (
     "领福利", "去领取", "去观看", "去完成", "去打开", "去搜索", "去参与", "去赚钱",
@@ -128,6 +164,14 @@ class DeviceInterrupted(FlowError):
     """设备或前台应用暂时不可用。"""
 
 
+class AdbRecoveryExpired(RuntimeError):
+    """搜索任务的设备重连已超时。"""
+
+
+class SearchActionUnconfirmed(FlowError):
+    """设备恢复后，需要按新画面核对之前的操作。"""
+
+
 class UnresolvedScreen(RuntimeError):
     """本地 AI 无法确认如何恢复当前页面。"""
 
@@ -148,21 +192,28 @@ class Adb:
         self.profile = profile
         self.width, self.height = SCREEN_W, SCREEN_H
         self.task_title: str | None = None
+        self.recovery_seconds = 0.0
+        self.recovery_expired = False
+
+    def active_time(self) -> float:
+        return time.monotonic() - self.recovery_seconds
 
     def _selector(self) -> list[str]:
         return ["-s", self.serial] if self.serial else []
 
-    def _run(self, args: Sequence[str], timeout: int = 60) -> subprocess.CompletedProcess:
+    def _run(self, args: Sequence[str], timeout: float = 60, *, binary: bool = False) -> subprocess.CompletedProcess:
         started = time.monotonic()
-        with progress.countdown(progress.APP_KUAISHOU, self.task_title, "等待 ADB 响应", timeout):
-            p = subprocess.run(["adb", *self._selector(), *args],
-                               capture_output=True, text=True, encoding="utf-8",
-                               errors="replace", timeout=timeout)
+        operation = "等待设备截图" if binary else "等待 ADB 响应"
+        with progress.countdown(progress.APP_KUAISHOU, self.task_title, operation, timeout):
+            text_options = {} if binary else {"encoding": "utf-8", "errors": "replace"}
+            p = subprocess.run(["adb", *self._selector(), *args], capture_output=True,
+                               timeout=timeout, **text_options)
         try:
             from droidfleet import log as run_log
 
+            stderr = p.stderr.decode("utf-8", "replace") if binary else p.stderr
             run_log.adb_result(args=list(args), returncode=p.returncode,
-                               ms=int((time.monotonic() - started) * 1000), stderr=p.stderr[:1000])
+                               ms=int((time.monotonic() - started) * 1000), stderr=stderr[:1000])
         except Exception:
             pass
         return p
@@ -208,8 +259,11 @@ class Adb:
                 raise ValueError("无法在按钮内选出非中心落点")
         except ValueError as error:
             raise ScreenNotRecognized(f"「{text}」{error}") from error
+        before = self.recovery_seconds
         if not self.foreground().startswith(PKG + "/"):
             raise DeviceInterrupted(f"快手已离开前台，未点击「{text}」")
+        if self.recovery_seconds != before:
+            raise SearchActionUnconfirmed(f"ADB 恢复后重新核对「{text}」的位置")
         self.sh(f"input tap {x} {y}")
         wait = self.profile.post_tap()
         report_progress("tap", "点击", task=self.task_title, tap=(text, x, y), wait=wait,
@@ -218,8 +272,11 @@ class Adb:
 
     def swipe(self, *, down: bool, distance: Tuple[float, float]) -> None:
         gesture = self.profile.swipe(self.width, self.height, down=down, distance=distance)
+        before = self.recovery_seconds
         if not self.foreground().startswith(PKG + "/"):
             raise DeviceInterrupted("快手已离开前台")
+        if self.recovery_seconds != before:
+            raise SearchActionUnconfirmed("ADB 恢复后重新核对滑动前的页面")
         self.sh("input swipe " + " ".join(map(str, gesture)))
         progress.wait(progress.APP_KUAISHOU, self.task_title, "滑动后等待页面响应", self.profile.swipe_pause())
 
@@ -231,26 +288,23 @@ class Adb:
         self.sh(f"input keyevent {code}")
         self.pause(0.5)
 
-    def dump_xml(self, retries: int = 2) -> Optional[str]:
-        """软失败：该机型快手常驻动画会导致 "could not get idle state"，返回 None 由 OCR 兜底。"""
-        for _ in range(retries):
-            try:
-                self.sh("uiautomator dump --compressed /sdcard/kq_ui.xml >/dev/null 2>&1")
-                p = self._run(["exec-out", "cat", "/sdcard/kq_ui.xml"], timeout=40)
-                body = p.stdout.lstrip()
-                if p.returncode == 0 and body.startswith("<?xml") and "<hierarchy" in body:
-                    return body
-            except (RuntimeError, subprocess.SubprocessError):
-                pass
-            self.pause(0.6)
-        return None
+    def dump_xml(self) -> Optional[str]:
+        """只使用本次生成的层级。动画导致取不到层级时尽快交给 OCR。"""
+        command = (
+            'path=$(mktemp /data/local/tmp/coinflow-ui.XXXXXX) || exit 1; '
+            """trap 'rm -f "$path"' EXIT; """
+            'timeout 5s uiautomator dump --compressed "$path" >/dev/null '
+            '&& test -s "$path" && cat "$path"'
+        )
+        try:
+            body = self.sh(command, timeout=8).lstrip()
+        except (DeviceInterrupted, subprocess.TimeoutExpired):
+            return None
+        return body if body.startswith("<?xml") and "</hierarchy>" in body else None
 
     def screenshot(self) -> bytes:
         for _ in range(3):
-            timeout = 90
-            with progress.countdown(progress.APP_KUAISHOU, self.task_title, "等待设备截图", timeout):
-                p = subprocess.run(["adb", *self._selector(), "exec-out", "screencap", "-p"],
-                                   capture_output=True, timeout=timeout)
+            p = self._run(("exec-out", "screencap", "-p"), timeout=90, binary=True)
             if p.returncode == 0 and len(p.stdout) >= 24 and p.stdout.startswith(b"\x89PNG\r\n\x1a\n"):
                 width = int.from_bytes(p.stdout[16:20], "big")
                 height = int.from_bytes(p.stdout[20:24], "big")
@@ -261,13 +315,108 @@ class Adb:
         raise DeviceInterrupted("screencap 失败")
 
     def foreground(self) -> str:
-        out = self.sh("dumpsys activity activities | grep -E 'topResumedActivity' | head -1")
-        m = re.search(r"u0 ([\w.]+)/([\w.$]+)", out)
-        return f"{m.group(1)}/{m.group(2)}" if m else out.strip()
+        return focused_component(self.sh("dumpsys window"))
 
     def start_app(self) -> None:
         self.sh(f"am start -n {MAIN_ACTIVITY}")
         self.pause(3.0)
+
+
+class SearchAdb(Adb):
+    RECONNECT_INTERVAL = 5
+    RECONNECT_LIMIT = 60
+    FOREGROUND = ("shell", "dumpsys window")
+    SCREENSHOT = ("exec-out", "screencap", "-p")
+    SAFE_COMMANDS = {FOREGROUND, SCREENSHOT, ("get-state",), ("shell", "input keyevent KEYCODE_WAKEUP")}
+
+    def ensure(self) -> None:
+        if not self.serial:
+            result = super()._run(("get-serialno",), timeout=10)
+            serial = result.stdout.strip()
+            if result.returncode != 0 or not serial or serial == "unknown":
+                raise DeviceInterrupted("未确认搜索任务应连接的设备，请核对控制台选中的设备")
+            self.serial = serial
+        super().ensure()
+
+    def _run(self, args: Sequence[str], timeout: float = 60, *, binary: bool = False) -> subprocess.CompletedProcess:
+        if self.recovery_expired:
+            raise AdbRecoveryExpired("ADB 连续 60 秒未恢复，已停止搜索看广告")
+        command = tuple(args)
+        safe = command in self.SAFE_COMMANDS
+        gesture = len(command) == 2 and command[0] == "shell" and command[1].startswith("input ")
+        if not (safe or gesture):
+            return super()._run(args, timeout=timeout, binary=binary)
+        timeout = min(timeout, 12 if command == self.SCREENSHOT else 10)
+        try:
+            return self._checked(command, timeout, binary)
+        except (AdbTransportError, subprocess.TimeoutExpired) as error:
+            with progress.pause_countdown():
+                retry = command if safe else self.FOREGROUND
+                result = self._reconnect(retry, timeout, binary if safe else False, error)
+            if not safe:
+                raise SearchActionUnconfirmed("ADB 中断时手机操作结果待核实，重新识别当前页面") from error
+            return result
+
+    def _checked(self, args: tuple[str, ...], timeout: float, binary: bool) -> subprocess.CompletedProcess:
+        result = super()._run(args, timeout=timeout, binary=binary)
+        detail = result.stderr.decode("utf-8", "replace") if binary else result.stderr or result.stdout
+        if result.returncode != 0 and is_adb_transport_failure(detail):
+            raise AdbTransportError(detail.strip())
+        if args == ("get-state",) and result.returncode == 0 and result.stdout.strip() != "device":
+            raise AdbTransportError("ADB 未确认设备在线")
+        if args == self.FOREGROUND and result.returncode == 0 and not result.stdout.strip():
+            raise AdbTransportError("ADB 未返回前台应用")
+        if args == self.SCREENSHOT and result.returncode == 0 and not (
+            result.stdout.startswith(b"\x89PNG\r\n\x1a\n") and result.stdout.endswith(b"IEND\xaeB`\x82")
+        ):
+            raise AdbTransportError("未收到完整截图")
+        return result
+
+    def _probe(self, deadline: float, *args: str) -> subprocess.CompletedProcess | None:
+        timeout = min(2.0, deadline - time.monotonic())
+        if timeout > 0:
+            try:
+                return super()._run(args, timeout=timeout)
+            except subprocess.TimeoutExpired:
+                pass
+        return None
+
+    def _reconnect(self, args: tuple[str, ...], timeout: float, binary: bool,
+                   failure: AdbTransportError | subprocess.TimeoutExpired) -> subprocess.CompletedProcess:
+        started = time.monotonic()
+        deadline = started + self.RECONNECT_LIMIT
+        next_attempt = started + self.RECONNECT_INTERVAL
+        attempt = 0
+        try:
+            while (remaining := deadline - time.monotonic()) > 0:
+                delay = max(0.0, min(next_attempt - time.monotonic(), remaining))
+                progress.emit(progress.APP_KUAISHOU, self.task_title, "ADB 连接中断，重新连接当前设备",
+                              kind="adb.recovery.wait", level="warn", wait=delay, remaining=math.ceil(remaining))
+                time.sleep(delay)
+                if time.monotonic() >= deadline:
+                    break
+                attempt += 1
+                next_attempt = time.monotonic() + self.RECONNECT_INTERVAL
+                state = self._probe(deadline, "get-state")
+                online = state is not None and state.returncode == 0 and state.stdout.strip() == "device"
+                if self.serial and ":" in self.serial and (not online or attempt == 2):
+                    if online or (state is not None and "offline" in (state.stderr + state.stdout).lower()):
+                        self._probe(deadline, "disconnect", self.serial)
+                    self._probe(deadline, "connect", self.serial)
+                if (remaining := deadline - time.monotonic()) <= 0:
+                    break
+                try:
+                    result = self._checked(args, min(timeout, remaining), binary)
+                except (AdbTransportError, subprocess.TimeoutExpired) as error:
+                    failure = error
+                    continue
+                if result.returncode == 0 or online:
+                    report_progress("adb.recovery.ok", "ADB 已恢复，重新核对当前页面", task=self.task_title)
+                    return result
+            self.recovery_expired = True
+            raise AdbRecoveryExpired("ADB 连续 60 秒未恢复，已停止搜索看广告") from failure
+        finally:
+            self.recovery_seconds += time.monotonic() - started
 
 
 # ------------------------------------------------------------------ OCR
@@ -302,14 +451,116 @@ class Line:
         return f"{self.text}（{progress.pixel_position(self.x, self.y)}）"
 
 
-class Ocr:
-    def __init__(self):
-        self.helper = Path(__file__).resolve().parents[2] / "tools" / "douyin_ocr.py"
-        self.ready = self.helper.exists()
-        if not self.ready:
-            report_progress("ocr.error", "缺少 tools/douyin_ocr.py", level="error")
-            raise SystemExit(3)
+def _search_badge_texts(lines: Sequence[Line]) -> Iterator[str]:
+    for line in lines:
+        if line.cx < 570 and 75 <= line.cy <= 285:
+            yield re.sub(r"\s+", "", line.text)
 
+
+def _search_ad_badge(lines: Sequence[Line]) -> tuple[int | None, int] | None:
+    readings = set()
+    for text in _search_badge_texts(lines):
+        if match := SEARCH_AD_RECEIPT_RE.search(text):
+            readings.add((None, int(re.sub(r"[,，]", "", match[1]))))
+        elif match := SEARCH_AD_TIMER_RE.search(text):
+            readings.add((int(re.sub(r"[Il|]", "1", match[1])),
+                          int(re.sub(r"[,，]", "", match[2]))))
+    return readings.pop() if len(readings) == 1 else None
+
+
+def _search_ad_content(lines: Sequence[Line]) -> frozenset[str]:
+    """Use text in the advertisement itself, away from the timer and exit controls."""
+    return frozenset(
+        text[index:index + 2]
+        for line in lines
+        if 300 <= line.cy <= 2020 and not re.search(r"领取奖励|坚持退出|再看|金币", line.text)
+        if len(text := re.sub(r"[^\u4e00-\u9fff]", "", line.text)) >= 5
+        for index in range(len(text) - 1)
+    )
+
+
+@dataclass(frozen=True)
+class SearchAdReceipt:
+    amount: int
+    content: frozenset[str]
+
+
+def _search_ad_changed(before: frozenset[str], after: frozenset[str]) -> bool:
+    smallest = min(len(before), len(after))
+    return smallest >= 12 and len(before & after) < smallest * .20
+
+
+def _search_buttons(lines: Sequence[Line]) -> list[Line]:
+    return sorted((line for line in lines if line.text.strip() == "去搜索"
+                   and line.cx >= 780 and 290 < line.cy < 2250), key=lambda line: line.cy)
+
+
+def _search_keywords(lines: Sequence[Line]) -> list[tuple[str, Line]]:
+    rows = []
+    for button in _search_buttons(lines):
+        titles = {re.sub(r"[^\w\u4e00-\u9fff]", "", line.text) for line in lines
+                  if 185 <= line.x <= 610 and 13 <= button.cy - line.cy <= 86
+                  and not re.search(r"金币|最高|已完成|[+＋]|^[\d\s]+$", line.text)}
+        titles = {title for title in titles if len(title) >= 2 and not title.isdecimal()}
+        if len(titles) == 1:
+            rows.append((titles.pop(), button))
+    return [(title, button) for title, button in rows if sum(word == title for word, _ in rows) == 1]
+
+
+def _search_list_end(lines: Sequence[Line]) -> bool:
+    return any(re.fullmatch(r"(?:暂无更多|没有更多|已全部完成|已经到底|已到底)(?:热词|内容|了)?[。！!]?$",
+                            line.text.strip()) for line in lines if line.cy > 750)
+
+
+def _search_page(lines: Sequence[Line]) -> bool:
+    if _search_ad_badge(lines) is not None or any(
+        (line.text.strip() in {"仍要退出", "继续观看", "领取奖励"}
+         or SEARCH_REPLAY_RE.search(re.sub(r"\s+", "", line.text)))
+        and 730 <= line.cy <= 1750
+        for line in lines
+    ):
+        return False
+    if any("推荐热词" in re.sub(r"\s+", "", line.text) and line.cx < 450 for line in lines):
+        return True
+    header = any(line.text.strip() == "搜索" and line.cy < 235 and line.cx > 780 for line in lines)
+    banner = any(re.fullmatch(r"选(?:词)?搜索(?:赚|贝兼)金?[币市]", re.sub(r"\s+", "", line.text))
+                 and line.cx < 680 and 190 <= line.cy <= 460 for line in lines)
+    progress_seen = any(re.search(r"今日任务|完成进度|已完成\d+[/／]\d+", re.sub(r"\s+", "", line.text))
+                        and line.cy < 950 for line in lines)
+    return (header or banner) and (progress_seen or bool(_search_buttons(lines)) or _search_list_end(lines))
+
+
+def _floating_chest_badges(lines: Sequence[Line]) -> list[Line]:
+    return [line for line in lines if line.cx >= 820 and line.cy >= 450
+            and CHEST_BADGE_RE.fullmatch(re.sub(r"\s+", "", line.text))]
+
+
+def _search_entry_covered(lines: Sequence[Line], bounds: Bounds) -> bool:
+    left, top, right, bottom = bounds
+    return any(right >= max(770, badge.x - 35) and left <= min(SCREEN_W, badge.right + 35)
+               and bottom >= badge.y - 185 and top <= badge.bounds[3] + 24
+               for badge in _floating_chest_badges(lines))
+
+
+def _search_offer_heading(panel: Sequence[Line]) -> bool:
+    return any(250 <= ln.cx <= 830 and 730 <= ln.cy <= 1670
+               and SEARCH_REPLAY_RE.search(re.sub(r"\s+", "", ln.text)) for ln in panel)
+
+
+def _search_offer(lines: Sequence[Line]) -> tuple[int | None, Line] | None:
+    if not _search_offer_heading(lines):
+        return None
+    panel = [ln for ln in lines if 250 <= ln.cx <= 830 and 730 <= ln.cy <= 1670]
+    amounts = {int(re.sub(r"[,，]", "", match[1])) for ln in panel
+               if (match := re.search(rf"最高(?:可)?领(?:取)?{SEARCH_COIN_AMOUNT}金[币市]",
+                                      re.sub(r"\s+", "", ln.text)))}
+    buttons = [ln for ln in panel if ln.text.strip() == "领取奖励"]
+    if len(buttons) == 1 and len(amounts) <= 1:
+        return next(iter(amounts), None), buttons[0]
+    return None
+
+
+class Ocr:
     def read(self, png: bytes, *, task: str | None = None) -> List[Line]:
         import tempfile
 
@@ -319,18 +570,16 @@ class Ocr:
                 fh.write(png)
             timeout = 90
             with progress.countdown(progress.APP_KUAISHOU, task, "等待页面文字识别", timeout):
-                p = subprocess.run([sys.executable, str(self.helper), "tsv", tmp],
-                                   capture_output=True, text=True, encoding="utf-8",
-                                   errors="replace", timeout=timeout)
+                output = shared_ocr.helper_output(["tsv", tmp], timeout=timeout)
+        except (AdbError, OSError) as error:
+            raise OcrFailure(str(error)[:160]) from error
         finally:
             try:
                 os.remove(tmp)
             except OSError:
                 pass
-        if p.returncode != 0:
-            raise OcrFailure(f"OCR 退出码 {p.returncode}: {p.stderr.strip()[:120]}")
         out: List[Line] = []
-        for raw in p.stdout.splitlines():
+        for raw in output.decode("utf-8", "replace").splitlines():
             parts = raw.split("\t")
             if len(parts) != 5:
                 continue
@@ -431,13 +680,15 @@ class KuaishouRewards:
         self.args = args
         self.rules = load_rules("kuaishou")
         self.profile = HumanProfile.new(rules=self.rules)
-        self.adb = Adb(args.serial, self.profile)
+        self.adb = (SearchAdb if args.open_task == SEARCH_TASK else Adb)(args.serial, self.profile)
+        self.adb.task_title = args.open_task
         self.ocr = Ocr()
         self.results: List[Result] = []
         self.started = time.time()
-        self.deadline = self.started + args.minutes * 60
-        self.deny = [re.compile(p) for p in DENY_PATTERNS]
-        self.deny.extend(re.compile(p) for p in self.rules.list_of("safety.deny.regex", []))
+        self.deadline = (float("inf") if args.open_task == SEARCH_TASK and args.minutes == 0
+                         else self.started + args.minutes * 60)
+        task_exceptions = OPEN_TASK_LOCAL_EXCEPTIONS.get(args.open_task, set())
+        self.deny = [re.compile(p) for p in DENY_PATTERNS if p not in task_exceptions]
         if args.deny:
             self.deny.extend(re.compile(p) for p in args.deny.split(",") if p)
         self.allow_override = re.compile(args.allow) if args.allow else None
@@ -450,7 +701,8 @@ class KuaishouRewards:
         report_progress("task.detail", msg, task=self.adb.task_title,
                         level=level, visible=self.args.verbose)
 
-    def lines(self) -> List[Line]:
+    def lines(self, *, focus_list: bool = False, focus_search: bool = False,
+              focus_navigation: bool = False, focus_search_entry: bool = False) -> List[Line]:
         png = self.adb.screenshot()
         try:
             lines = self.ocr.read(png, task=self.adb.task_title)
@@ -460,14 +712,84 @@ class KuaishouRewards:
                 if decision is not None and decision.action == "wait":
                     time.sleep(self.profile.poll_delay())
                     if self.adb.foreground().startswith(PKG + "/"):
-                        lines = self.ocr.read(self.adb.screenshot(), task=self.adb.task_title)
+                        png = self.adb.screenshot()
+                        lines = self.ocr.read(png, task=self.adb.task_title)
                     else:
                         raise DeviceInterrupted("快手不在前台")
                 else:
                     raise UnresolvedScreen("OCR 无法读取当前页面")
             else:
                 raise DeviceInterrupted("快手不在前台")
-        return self._logical_lines(lines)
+        logical = self._logical_lines(lines)
+        if focus_search:
+            return self._focus_search_page(png, logical, confirm_entry=focus_search_entry)
+        if (focus_navigation or focus_list) and not self._is_center(logical):
+            header = self._ocr_region(png, (20, 60, 1000, 208))
+            if self._is_center([*logical, *header]):
+                logical.extend(header)
+                run_log.event("task.center.ocr", source="header_crop")
+            elif focus_navigation and self._rewards_tab(logical) is None:
+                logical.extend(self._ocr_region(png, (590, 2090, 925, 2280)))
+        if not focus_list or not self._is_task_list(logical):
+            return logical
+        frame = shared_ocr.Screen(png, self.adb.width, self.adb.height, [
+            shared_ocr.Line(line.text, line.cx / SCREEN_W, line.cy / SCREEN_H,
+                            line.w / SCREEN_W, line.h / SCREEN_H) for line in logical
+        ])
+        focused = tasklist.focused_ocr(frame)
+        if focused is None:
+            return logical
+        # 中心页标题和固定余额优先使用原截图，分区结果只替换任务列表正文。
+        result = [Line(line.text, line.min_x * SCREEN_W, line.min_y * SCREEN_H,
+                       line.w * SCREEN_W, line.h * SCREEN_H) for line in focused.lines]
+        if self.args.open_task == SEARCH_TASK:
+            result.extend(_floating_chest_badges(logical))
+        return result
+
+    def _ocr_region(self, png: bytes, bounds: Bounds) -> list[Line]:
+        width, height = self.adb.width, self.adb.height
+        left, top, right, bottom = bounds
+        cropped = shared_ocr.read_crop(shared_ocr.Screen(png, width, height, []), (
+            round(left * width / SCREEN_W), round(top * height / SCREEN_H),
+            round(right * width / SCREEN_W), round(bottom * height / SCREEN_H),
+        ))
+        return [Line(line.text, line.min_x * SCREEN_W, line.min_y * SCREEN_H,
+                     line.w * SCREEN_W, line.h * SCREEN_H) for line in cropped]
+
+    def _focus_search_page(self, png: bytes, lines: list[Line], *, confirm_entry: bool = False) -> list[Line]:
+        if confirm_entry and self._is_center(lines):
+            return lines
+        if (confirm_entry and not _search_page(lines) and _search_ad_badge(lines) is None
+                and not _search_offer_heading(lines)):
+            recovered = lines.copy()
+            for region in ((28, 75, 1050, 860), (25, 760, 530, 1050)):
+                additions = self._ocr_region(png, region)
+                recovered.extend(line for line in additions if not any(
+                    line.text == known.text and abs(line.cy - known.cy) <= 28
+                    and abs(line.cx - known.cx) <= 55 for known in recovered))
+                if self._is_center(recovered):
+                    return recovered
+                if _search_page(recovered):
+                    lines = recovered
+                    run_log.event("task.search.page.ocr", task=SEARCH_TASK, source="header_crop")
+                    break
+        if _search_page(lines):
+            matched = {button.bounds for _, button in _search_keywords(lines)}
+            for button in _search_buttons(lines):
+                if button.bounds in matched:
+                    continue
+                # 热词卡上半行是标题，下半行是金币。只补读当前按钮左侧的标题。
+                title = self._ocr_region(png, (212, max(190, button.cy - 88), 690, button.cy - 9))
+                if title:
+                    lines = [line for line in lines if not (185 <= line.x <= 610
+                             and 13 <= button.cy - line.cy <= 86)] + title
+            return lines
+        if _search_ad_badge(lines) is None and _search_offer(lines) is None:
+            for region in ((50, 75, 615, 270), (118, 114, 555, 209)):
+                badge = self._ocr_region(png, region)
+                if _search_ad_badge(badge) is not None:
+                    return [line for line in lines if not (line.cx < 570 and 75 <= line.cy <= 285)] + badge
+        return lines
 
     def _logical_lines(self, lines: Sequence[Line]) -> list[Line]:
         sx, sy = SCREEN_W / self.adb.width, SCREEN_H / self.adb.height
@@ -520,12 +842,13 @@ class KuaishouRewards:
             return None
         return fresh[1], fresh[2]
 
-    def read_current(self) -> Tuple[str, List[Line]]:
+    def read_current(self, *, focus_search: bool = False, focus_search_entry: bool = False) -> Tuple[str, List[Line]]:
         def read() -> Tuple[str, List[Line]]:
             foreground = self.adb.foreground()
             if not foreground.startswith(PKG + "/"):
                 raise DeviceInterrupted("快手不在前台")
-            return foreground, self.lines()
+            return foreground, (self.lines(focus_search=True, focus_search_entry=focus_search_entry)
+                                if focus_search else self.lines())
 
         return read_after_interruption(
             self.profile, read, (DeviceInterrupted, subprocess.TimeoutExpired),
@@ -549,35 +872,45 @@ class KuaishouRewards:
         self.tap_target(ln.bounds, ln.text, why=why)
 
     def tap_target(self, bounds: Bounds, text: str, *, why: str = "", allow_nav: bool = False,
-                   row: TaskRow | None = None, layout_only: bool = False) -> None:
+                   row: TaskRow | None = None, layout_only: bool = False,
+                   locate_line: Callable[[Sequence[Line]], Line | None] | None = None,
+                   focus_search: bool = False) -> None:
         if any(word in text for word in NEVER_TAP):
             raise FlowError(f"拒绝点击禁止文案「{text}」{why}")
         reason = safety.check(text, self.rules)
         if reason is not None:
             run_log.event("safety.block", level="warn", text=text, reason=reason, why=why)
             raise FlowError(f"安全规则拦截「{text}」：{reason}")
+        initial_recovery = self.adb.recovery_seconds
         origin = self.adb.foreground()
         if not origin.startswith(PKG + "/"):
             raise DeviceInterrupted("快手已离开前台")
-        deadline = time.monotonic() + max(0.0, self.deadline - time.time())
 
         def locate() -> Bounds | None:
             foreground = self.adb.foreground()
             if not foreground.startswith(PKG + "/"):
                 raise DeviceInterrupted("快手已离开前台")
             if foreground != origin:
+                if self.adb.recovery_seconds != initial_recovery:
+                    raise SearchActionUnconfirmed("ADB 恢复后页面已切换，重新核对操作结果")
                 raise ScreenNotRecognized("快手页面已切换")
             if row is not None:
                 current = self._locate(row.title, attempts=1)
                 if current is None or current.action != text or self.deny_reason(current):
                     return None
                 return current.bounds
+            if locate_line is not None:
+                line = locate_line(self.lines(focus_search=True) if focus_search else self.lines())
+                return line.bounds if line is not None else None
             normalized = text.strip(" ›>|")
+            rewards_nav = allow_nav and normalized == "去赚钱"
             tolerance = self.profile.rules.num("human.touch.stable_tolerance_px")
             left, top, right, bottom = bounds
+            lines = [] if layout_only else self.lines(focus_navigation=rewards_nav)
             candidates = [
-                ln.bounds for ln in ([] if layout_only else self.lines())
-                if ln.text.strip(" ›>|") == normalized
+                ln.bounds for ln in lines
+                if (ln.text.strip(" ›>|") == normalized
+                    or (rewards_nav and self._rewards_tab((ln,)) is not None))
                 and left - tolerance <= ln.cx <= right + tolerance
                 and top - tolerance <= ln.cy <= bottom + tolerance
             ]
@@ -594,12 +927,27 @@ class KuaishouRewards:
             return candidates[0] if len(candidates) == 1 else None
 
         time.sleep(self.profile.pre_tap())
-        fresh = confirm_stable(self.profile, bounds, locate, lambda item: item, deadline=deadline,
-                               matches=self.profile.same_bounds)
-        if fresh is None:
-            run_log.event("tap.unstable", text=text)
-            raise ScreenNotRecognized(f"「{text}」位置未稳定")
-        self.adb.tap(fresh, text, allow_nav=allow_nav)
+        same_bounds = self.profile.same_bounds
+        if locate_line is not None or (row is not None and self.args.open_task):
+            # 身份仍须重复确认，允许同一文字框有几个像素的 OCR 抖动。
+            def same_bounds(before: Bounds, after: Bounds) -> bool:
+                return all(abs(previous - current) <= 8 for previous, current in zip(before, after))
+        checked_recovery = initial_recovery
+        while True:
+            deadline = time.monotonic() + max(0.0, self.deadline - time.time() + self.adb.recovery_seconds)
+            fresh = confirm_stable(self.profile, bounds, locate, lambda item: item, deadline=deadline,
+                                   matches=same_bounds)
+            if fresh is not None:
+                self.adb.tap(fresh, text, allow_nav=allow_nav)
+                return
+            if self.adb.recovery_seconds == checked_recovery:
+                run_log.event("tap.unstable", text=text)
+                raise ScreenNotRecognized(f"「{text}」位置未稳定")
+            checked_recovery = self.adb.recovery_seconds
+            current = locate()
+            if current is None:
+                raise SearchActionUnconfirmed(f"ADB 恢复后未看到原「{text}」按钮，重新核对页面")
+            bounds = current
 
     # --- 页面判定
     def fg_now(self) -> str:
@@ -608,24 +956,58 @@ class KuaishouRewards:
         except (RuntimeError, subprocess.SubprocessError):
             return ""
 
+    @staticmethod
+    def _rewards_tab(lines: Sequence[Line]) -> Optional[Line]:
+        hits = [line for line in lines if line.text.strip(" ›>|") in REWARDS_TAB_TEXTS
+                and line.y > 2100 and 600 <= line.cx <= 900]
+        return hits[0] if len(hits) == 1 else None
+
+    @staticmethod
+    def _header_text(text: str) -> str:
+        # 快手原生任务页的返回箭头可能跟标题或金币余额被 OCR 粘成一行。
+        return text.strip().lstrip(CENTER_BACK_MARKS + " ")
+
+    @staticmethod
+    def _sticky_balance(lines: Sequence[Line]) -> tuple[Optional[int], Optional[str]]:
+        header = [KuaishouRewards._header_text(line.text) for line in lines if 50 <= line.y < 200]
+        coins = next((match[1] for text in header if (match := COIN_HEADER_RE.match(text))), None)
+        cash = next((match[1] for text in header if (match := CASH_HEADER_RE.search(text))), None)
+        return (int(coins.replace(",", "").replace("，", "")) if coins else None,
+                cash.replace("．", ".").replace("·", ".") if cash else None)
+
+    def _is_center(self, lines: Sequence[Line]) -> bool:
+        if any(re.sub(r"\s+", "", self._header_text(ln.text)) == CENTER_TITLE
+               for ln in lines if ln.y < 330):
+            return True
+        # 原生任务中心下滑后显示带返回键的紧凑余额栏，底部没有「去赚钱」。
+        coins, cash = self._sticky_balance(lines)
+        if coins is None or cash is None:
+            return False
+        return self._rewards_tab(lines) is not None or any(
+            50 <= ln.y < 200 and ln.cx < 440 and ln.text.lstrip().startswith(tuple(CENTER_BACK_MARKS))
+            and COIN_HEADER_RE.match(self._header_text(ln.text)) for ln in lines
+        )
+
+    def _is_task_list(self, lines: Sequence[Line]) -> bool:
+        return self._is_center(lines) and not any(
+            260 <= ln.cx <= 820 and 470 <= ln.cy <= 1680
+            and any(label in ln.text for label in self.REWARD_MODAL_TITLES) for ln in lines
+        )
+
     def state(self) -> State:
-        """OCR 为准：该机型 XML dump 经常只拿到部分窗口/过期层级。"""
-        lines = self.lines()
-        has_title = any(CENTER_TITLE in ln.text for ln in lines if ln.y < 330)
-        sidebar = any(ln.text in ("常用功能", "工具服务", "我的钱包") and ln.x < 560
-                      and ln.y > 600 for ln in lines)
-        tab_line = next((ln for ln in lines if ln.text.strip() == "去赚钱" and ln.y > 2100), None)
+        """优先用当前截图确认任务中心，必要时再读取界面层级。"""
+        lines = self.lines(focus_navigation=True)
+        center = self._is_center(lines)
+        sidebar = not center and any(ln.text in ("常用功能", "工具服务", "我的钱包") and ln.x < 560
+                                    and ln.y > 600 for ln in lines)
+        tab_line = self._rewards_tab(lines)
         tab = tab_line.bounds if tab_line else None
-        if not tab:
-            nodes = self.nodes()
-            if nodes:
-                tab_node = next((n for n in nodes if self._sane(n) and n.clickable
-                                 and (n.desc or n.text) == "去赚钱" and n.cy > 2100), None)
-                if tab_node:
-                    tab = tab_node.bounds
+        if not center and not sidebar and tab is None:
+            tab_node = next((n for n in self.nodes() or [] if self._sane(n) and n.clickable
+                             and (n.desc or n.text) == "去赚钱" and n.cy > 2100), None)
+            tab = tab_node.bounds if tab_node else None
         self._last_rows = self.rows_from(lines)
-        return State(center=bool(has_title and not sidebar), sidebar=sidebar, tab=tab,
-                     source="ocr")
+        return State(center=center, sidebar=sidebar, tab=tab, source="ocr")
 
     def sidebar_open(self) -> bool:
         return self.state().sidebar
@@ -635,35 +1017,14 @@ class KuaishouRewards:
         t = text.strip(" ›>|")
         return t in ACTION_LABELS
 
-    def _nav_to_rewards(self) -> bool:
-        """从可见控件定位底部「去赚钱」标签。"""
-        nodes = self.nodes()
-        if nodes:
-            tab = next((n for n in nodes if self._sane(n) and n.clickable and (n.desc or n.text) == "去赚钱"
-                        and n.cy > 2100), None)
-            if tab:
-                self.tap_target(tab.bounds, "去赚钱", allow_nav=True)
-                self.adb.pause(2.2)
-                return True
-        try:
-            lines = self.lines()
-        except FlowError:
-            lines = []
-        tab_line = next((ln for ln in lines if ln.text.strip() in ("去赚钱", "去赚钱›")
-                         and ln.y > 2100), None)
-        if tab_line:
-            self.tap_target(tab_line.bounds, "去赚钱", allow_nav=True)
-            self.adb.pause(2.2)
-            return True
-        return False
-
     def ensure_center(self, tries: int = 8) -> bool:
         self._last_rows = []
         recovered = False
+        nav_attempts = 0
         for _ in range(tries):
             fg = self.adb.foreground()
-            if PKG not in fg:
-                self.log(f"不在快手({fg})，重启")
+            if fg.partition("/")[0] != PKG:
+                report_progress("app.open", "正在打开快手极速版", task=self.adb.task_title)
                 self.adb.start_app()
                 continue
             try:
@@ -673,21 +1034,34 @@ class KuaishouRewards:
                 self.adb.pause(1.0)
                 continue
             if st.sidebar:
-                self.adb.key("KEYCODE_BACK")
+                try:
+                    self.adb.key("KEYCODE_BACK")
+                except SearchActionUnconfirmed:
+                    continue
                 self.adb.pause(0.8)
                 continue
             if st.center:
                 return True
-            if self.close_overlay():
+            try:
+                if self.close_overlay():
+                    continue
+            except SearchActionUnconfirmed:
                 continue
             if st.tab:
-                self.tap_target(st.tab, "去赚钱", allow_nav=True)
+                if nav_attempts >= 2:
+                    raise UnresolvedScreen("「去赚钱」点击后未确认任务中心，已停止重复点击")
+                try:
+                    self.tap_target(st.tab, "去赚钱", allow_nav=True)
+                except SearchActionUnconfirmed:
+                    continue
+                nav_attempts += 1
                 self.adb.pause(2.2)
-            elif self._nav_to_rewards():
-                continue
             elif any(k in fg for k in ("AwardVideoPlayActivity", "KwaiYodaWebViewActivity",
                                        "AdKwaiRnActivity", "PhotoDetailActivity")) or "live" in fg.lower():
-                self.adb.key("KEYCODE_BACK")
+                try:
+                    self.adb.key("KEYCODE_BACK")
+                except SearchActionUnconfirmed:
+                    continue
                 self.adb.pause(1.2)
             else:
                 if recovered or self.recover("进入任务中心时遇到未识别页面") is None:
@@ -705,14 +1079,17 @@ class KuaishouRewards:
         recovered = False
         for _ in range(tries):
             try:
-                if self.state().center:
+                state = self.state()
+                if state.center:
                     return True
             except FlowError:
-                pass
+                state = None
             foreground = self.adb.foreground()
             if not foreground.startswith(PKG + "/"):
                 raise DeviceInterrupted("快手不在前台")
-            if self._nav_to_rewards():
+            if state is not None and state.tab is not None and not state.sidebar:
+                self.tap_target(state.tab, "去赚钱", allow_nav=True)
+                self.adb.pause(2.2)
                 continue
             if not (any(k in foreground for k in ("AwardVideoPlayActivity", "KwaiYodaWebViewActivity",
                                                    "AdKwaiRnActivity", "PhotoDetailActivity"))
@@ -808,18 +1185,27 @@ class KuaishouRewards:
             unique.append(r)
         return unique
 
-    def scroll_top(self) -> None:
-        previous = self.lines()
-        stale = 0
-        for _ in range(10):
-            if any(ln.text == "我的金币" and ln.y < 420 for ln in previous):
-                return
-            self.adb.swipe(down=False, distance=self.profile.list_distance("search"))
-            current = self.lines()
-            stale = stale + 1 if current and current == previous else 0
-            if stale >= 2:
-                return
-            previous = current
+    def scroll_top(self) -> list[Line]:
+        report_progress("task.list.reset", "回到「去赚钱」并恢复页面初始位置", task=self.adb.task_title)
+        def read() -> list[Line]:
+            return self.lines(focus_navigation=True)
+
+        def scroll_up(_lines: list[Line]) -> None:
+            try:
+                self.adb.swipe(down=False, distance=self.profile.list_distance("search"))
+            except SearchActionUnconfirmed:
+                pass  # rewind 先重读任务列表，再决定是否还需要滑动。
+
+        top = tasklist.rewind(
+            read(), read=read, is_list=self._is_task_list,
+            at_top=lambda lines: any(ln.text.startswith("我的金币") and ln.y < 420 for ln in lines),
+            position=lambda lines: tasklist.fingerprint(
+                (ln.text, ln.cx / SCREEN_W, ln.cy / SCREEN_H) for ln in lines),
+            scroll_up=scroll_up,
+        )
+        if top is None:
+            raise UnresolvedScreen("未确认「去赚钱」任务列表顶部")
+        return top
 
     def scroll_down(self) -> None:
         self.adb.swipe(down=True, distance=self.profile.list_distance("search"))
@@ -852,6 +1238,15 @@ class KuaishouRewards:
     def deny_reason(self, row: TaskRow) -> Optional[str]:
         if self.only and not self.only.search(row.title):
             return "--only 未匹配"
+        for text in (row.title, row.action, row.sub):
+            reason = safety.check(text, self.rules)
+            if reason:
+                return reason
+        if any(word in row.title or word in row.action for word in NEVER_TAP):
+            return "禁止文案"
+        if self.args.open_task and (row.title != self.args.open_task
+                                    or row.action not in OPEN_TASK_ACTIONS[self.args.open_task]):
+            return "任务按钮与预期不符"
         hay = f"{row.title}|{row.action}|{row.sub}"
         if self.allow_override and self.allow_override.search(row.title):
             return None
@@ -861,8 +1256,6 @@ class KuaishouRewards:
         for pat in self.deny:
             if pat.search(hay):
                 return f"黑名单 /{pat.pattern}/"
-        if any(w in row.title or w in row.action for w in NEVER_TAP):
-            return "禁止文案"
         return None
 
     # --- 领奖弹窗
@@ -873,8 +1266,18 @@ class KuaishouRewards:
     EXIT_LABELS = (*OVERLAY_CLOSE_DESCS, "返回", "返回上一页", "返回上一级",
                    "返回上层", "退出", "退出直播间", "navigate up", "go back")
 
-    def close_overlay(self) -> bool:
+    def close_overlay(self, *, region: Bounds | None = None) -> bool:
         """XML 优先：领奖弹窗的关闭按钮是无文字的 ViewGroup(content-desc=关闭弹窗)。"""
+        if region is not None:
+            left, top, right, bottom = region
+            choices = {n.bounds: n for n in self.nodes() or []
+                       if n.clickable and self._sane(n) and left <= n.cx <= right and top <= n.cy <= bottom
+                       and (n.desc in self.OVERLAY_CLOSE_DESCS or n.text in CLOSE_TEXTS)}
+            if len(choices) != 1:
+                return False
+            btn = next(iter(choices.values()))
+            self.tap_target(btn.bounds, btn.label, layout_only=True)
+            return True
         nodes = self.nodes()
         if nodes:
             btn = next((n for n in nodes if self._sane(n) and n.clickable and n.bounds[3] <= CONTENT_BOTTOM
@@ -954,9 +1357,11 @@ class KuaishouRewards:
                         "AwardVideoPlayActivity", "AdKwaiRnActivity", "PhotoDetailActivity",
                         "KwaiYodaWebViewActivity"))):
                 return None
-            if not self.find(lines, rf"^{CENTER_TITLE}$", y_range=(0, 330)):
+            if not self._is_center(lines):
                 return None
             return self.read_balance(lines, strict_coins=True)[0]
+        except AdbRecoveryExpired:
+            raise
         except (RuntimeError, OSError, ValueError, subprocess.SubprocessError):
             return None
 
@@ -967,6 +1372,9 @@ class KuaishouRewards:
                 lines = self.lines()
             except FlowError:
                 return None, None
+        sticky = self._sticky_balance(lines)
+        if sticky[0] is not None and sticky[1] is not None and self._is_center(lines):
+            return sticky
         coins = None
         anchor = self.find(lines, r"我的金币", y_range=(120, 420))
         if anchor:
@@ -974,7 +1382,7 @@ class KuaishouRewards:
                        if strict_coins else r"[\d,]{3,9}[^\d]{0,2}")
             cand = [ln for ln in lines if anchor.y < ln.y <= anchor.y + 130
                     and (not strict_coins or ln.cx < SCREEN_W / 2)
-                    and re.fullmatch(pattern, ln.text.strip())]
+                    and re.fullmatch(pattern, ln.text.strip(" ›>》〉»"))]
             if cand and (not strict_coins or len(cand) == 1):
                 coins = int(re.sub(r"\D", "", cand[0].text))
         if coins is None and not strict_coins:
@@ -986,7 +1394,7 @@ class KuaishouRewards:
         anchor = self.find(lines, r"我的现金", y_range=(120, 420))
         if anchor:
             cand = [ln for ln in lines if anchor.y < ln.y <= anchor.y + 130
-                    and re.fullmatch(r"[\d.]+[、，.]?", ln.text.strip())]
+                        and re.fullmatch(r"[\d.]+[、，.]?", ln.text.strip())]
             cash = re.sub(r"[^\d.]", "", cand[0].text) if cand else None
         return coins, cash
 
@@ -1205,7 +1613,7 @@ class KuaishouRewards:
                 ln = self.find(fresh[1], f"^{text}$", y_range=(200, TAP_MAX_Y))
                 if ln:
                     return self.claim_on_page(ln, fresh[1])
-            if self.find(fresh[1], f"^{CENTER_TITLE}$", y_range=(0, 330)):
+            if self._is_center(fresh[1]):
                 return "unconfirmed:已恢复到任务中心，奖励未确认"
         raise UnresolvedScreen("任务落地页无法确认")
 
@@ -1227,8 +1635,7 @@ class KuaishouRewards:
     def enter_row(self, target: TaskRow) -> Optional[str]:
         origin = self.adb.foreground()
         before = self.lines()
-        start_center = any(ln.text == CENTER_TITLE and ln.y < 330 for ln in before)
-        if not start_center or not origin.startswith(PKG + "/"):
+        if not origin.startswith(PKG + "/") or not self._is_center(before):
             return None
         if any(any(label in ln.text for label in self.REWARD_MODAL_TITLES) for ln in before):
             return None
@@ -1248,7 +1655,7 @@ class KuaishouRewards:
             foreground, lines = state
             if not foreground.startswith(PKG + "/"):
                 return "unknown"
-            center = any(ln.text == CENTER_TITLE and ln.y < 330 for ln in lines)
+            center = self._is_center(lines)
             if foreground == origin and lines == before:
                 return "unchanged"
             landing = any(kind in foreground for kind in (
@@ -1310,7 +1717,7 @@ class KuaishouRewards:
                 status = "unconfirmed"
                 self._safe_back()
                 return Result(row.title, status, "点击结果未确认，本次运行暂缓该任务", time.time() - t0)
-            outcome = self.dispatch(foreground)
+            outcome = self._run_search() if target.title == SEARCH_TASK else self.dispatch(foreground)
             status, _, reason = outcome.partition(":")
             status = status or "done"
             return Result(row.title, status, reason, time.time() - t0)
@@ -1348,34 +1755,142 @@ class KuaishouRewards:
             if record is not None:
                 record.finish(self.read_center_coins(), status)
 
-    def _locate(self, title: str, attempts: int = 6) -> Optional[TaskRow]:
+    def _floating_open_task(self, title: str, lines: Sequence[Line]) -> Optional[TaskRow]:
+        if title == "任务中心宝箱":
+            choices = [ln for ln in lines if ln.cx > 860 and 1450 <= ln.y < TAP_MAX_Y
+                       and re.fullmatch(r"点击领\s*\d+\s*(?:金币)?", ln.text.strip())
+                       and ln.bounds[3] <= TAP_MAX_Y]
+            action = "点击领"
+        else:
+            amounts = [ln for ln in lines if ln.cx > 720 and 180 <= ln.y < 1050
+                       and re.fullmatch(r"\d+\s*金币待领(?:取)?", ln.text.strip())]
+            choices = [ln for ln in lines if ln.cx > 720 and 180 <= ln.y < 1050
+                       and ln.text.strip() == "立即领取"
+                       and any(abs(ln.cy - amount.cy) <= 115 for amount in amounts)]
+            action = "立即领取"
+        if len(choices) != 1:
+            return None
+        line = choices[0]
+        return TaskRow(title, action, line.bounds, sub=line.text, y=line.y)
+
+    @staticmethod
+    def _task_entry_visible(row: TaskRow) -> bool:
+        limit = TAP_MAX_Y if row.title == "任务中心宝箱" else 1770
+        minimum = 180 if row.title == "任务中心悬浮奖励" else 300
+        return minimum <= row.bounds[1] and row.bounds[3] <= limit
+
+    @staticmethod
+    def _open_task_heading(title: str, lines: Sequence[Line]) -> Line | None:
+        prefix = re.escape(title).replace(r"\.", r"[.．·]")
+        if title == SEARCH_TASK:
+            prefix = SEARCH_TITLE
+        rendered_title = re.compile(rf"^{prefix}(?:$|[\s0-9（(○◎©＋+]|最高)")
+        is_banner = title == "连续看视频7天"
+        titles = [ln for ln in lines if 200 <= ln.y < (1150 if is_banner else TAP_MAX_Y)
+                  and (35 if is_banner else 100) <= ln.x <= 600
+                  and rendered_title.match(re.sub(r"\s+(?=[0-9天])", "", ln.text.strip()))]
+        return titles[0] if len(titles) == 1 else None
+
+    def _open_task_row(self, title: str, lines: Sequence[Line]) -> Optional[TaskRow]:
+        """从同一张截图配对左侧任务标题与右侧按钮，忽略标题后的金币标签。"""
+        if not self._is_center(lines):
+            return None
+        if title in {"任务中心宝箱", "任务中心悬浮奖励"}:
+            return self._floating_open_task(title, lines)
+        heading = self._open_task_heading(title, lines)
+        if heading is None:
+            return None
+        is_banner = title == "连续看视频7天"
+        lower, upper = (0, 580) if is_banner else (-22, 90)
+        relevant = [ln for ln in lines if lower <= ln.cy - heading.cy <= upper]
+        actions = [ln for ln in relevant if ln.cx >= SCREEN_W * 0.72 and ln.w >= 40
+                   and ln.bounds[3] <= TAP_MAX_Y and (is_banner or abs(ln.cy - heading.cy) <= 62)
+                   and ln.text.strip() in OPEN_TASK_ACTIONS[title]]
+        if len(actions) != 1:
+            return None
+        action = actions[0]
+        if title == SEARCH_TASK and _search_entry_covered(lines, action.bounds):
+            return None
+        context = " ".join(ln.text for ln in relevant if ln is not action and ln.x < SCREEN_W * 0.72)
+        return TaskRow(title, action.text.strip(), action.bounds, sub=context, y=heading.y)
+
+    def _locate(self, title: str, attempts: int = 6, *, initial: list[Line] | None = None) -> Optional[TaskRow]:
         previous: list[tuple[str, float]] = []
         previous_side: bool | None = None
         stale = 0
+        opening = self.args.open_task is not None
         for attempt in range(attempts):
-            nodes = self.nodes()
-            trusted = bool(nodes) and any(n.text == CENTER_TITLE for n in nodes)
-            rows = self.parse_rows_xml(nodes) if trusted else []
-            if not rows:
-                try:
-                    rows = self.rows_from(self.lines())
-                except FlowError:
-                    rows = []
-            hit = next((r for r in rows if r.title == title), None)
-            if hit and (attempts == 1 or 520 <= hit.bounds[1] and hit.bounds[3] <= 1770):
+            heading = None
+            if opening:
+                if time.time() - self.adb.recovery_seconds >= self.deadline:
+                    return None
+                lines = initial if attempt == 0 and initial is not None else self.lines(focus_navigation=True)
+                if not self._is_task_list(lines):
+                    lines = self.lines(focus_navigation=True)
+                if not self._is_task_list(lines):
+                    return None
+                if title == SEARCH_TASK:
+                    heading = self._open_task_heading(title, lines)
+                hit = self._open_task_row(title, lines)
+                if hit is None:
+                    focused = self.lines(focus_list=True)
+                    if self._is_task_list(focused):
+                        if title == SEARCH_TASK and heading is None:
+                            heading = self._open_task_heading(title, focused)
+                        hit = self._open_task_row(title, focused)
+                    if hit is not None and title == SEARCH_TASK and _search_entry_covered(lines, hit.bounds):
+                        hit = None
+                    if hit is not None:
+                        # 同时保留全屏读到的同一行说明，供原有安全规则核对。
+                        hit.sub = " ".join([hit.sub, *(ln.text for ln in lines
+                                           if -32 <= ln.y - hit.y <= 100 and ln.cx < 0.66 * SCREEN_W)])
+                        run_log.event("task.entry.ocr", task=title, mode="columns")
+                snapshot = [(ln.text, round(ln.y / 20)) for ln in lines
+                            if 250 < ln.y < TAP_MAX_Y and ln.x < 700]
+            else:
+                nodes = self.nodes()
+                trusted = bool(nodes) and any(n.text == CENTER_TITLE for n in nodes)
+                rows = self.parse_rows_xml(nodes) if trusted else []
+                hit = next((r for r in rows if r.title == title), None)
+                if hit is None:
+                    try:
+                        lines = self.lines()
+                        if not self._is_task_list(lines):
+                            return None
+                        rows = self.rows_from(lines)
+                        hit = next((r for r in rows if r.title == title), None)
+                        if hit is None:
+                            focused = self.lines(focus_list=True)
+                            if not self._is_task_list(focused):
+                                return None
+                            hit = next((r for r in self.rows_from(focused) if r.title == title), None)
+                    except FlowError:
+                        pass
+                snapshot = [(row.title, row.y) for row in rows]
+            if hit and (attempts == 1 or (self._task_entry_visible(hit) if opening
+                                          else 520 <= hit.bounds[1] and hit.bounds[3] <= 1770)):
                 return hit
-            snapshot = [(row.title, row.y) for row in rows]
             stale = stale + 1 if snapshot and snapshot == previous else 0
             if stale >= 2 or attempt + 1 == attempts:
-                return hit
+                return None if opening and attempts > 1 else hit
             previous = snapshot
-            down = hit is None or hit.bounds[3] > 1770
+            down = heading.cy >= 900 if hit is None and heading is not None else hit is None or hit.bounds[3] > 1770
             if hit is None:
                 purpose = "search"
             else:
                 purpose = "correction" if previous_side is not None and down != previous_side else "near"
             previous_side = down if hit is not None else None
-            self.adb.swipe(down=down, distance=self.profile.list_distance(purpose))
+            if hit is None and heading is not None:
+                expected_button = (780, heading.cy - 40, 1035, heading.cy + 65)
+                if _search_entry_covered(lines, expected_button):
+                    report_progress("task.search.chest", "搜索入口靠近悬浮宝箱，移动任务行后复核", task=title)
+                distance = (.08, .13)
+            else:
+                distance = (.16, .23) if opening and purpose == "search" else self.profile.list_distance(purpose)
+            try:
+                self.adb.swipe(down=down, distance=distance)
+            except SearchActionUnconfirmed:
+                continue
         return None
 
     def _safe_back(self) -> None:
@@ -1386,6 +1901,268 @@ class KuaishouRewards:
         except (RuntimeError, subprocess.TimeoutExpired):
             pass
 
+    def _search_frames(self, timeout: float, *, entry: bool = False) -> Iterator[list[Line]]:
+        session_remaining = self.deadline - time.time() + self.adb.recovery_seconds
+        deadline = self.adb.active_time() + min(timeout, max(0.0, session_remaining))
+        while self.adb.active_time() < deadline:
+            yield self.read_current(focus_search=True, focus_search_entry=entry)[1]
+            time.sleep(0.5)
+
+    def _search_back(self) -> None:
+        recovery = self.adb.recovery_seconds
+        if not self.adb.foreground().startswith(PKG + "/"):
+            raise DeviceInterrupted("快手已离开前台")
+        if self.adb.recovery_seconds != recovery:
+            raise SearchActionUnconfirmed("ADB 恢复后重新核对返回前的页面")
+        self.adb.key("KEYCODE_BACK")
+
+    def _wait_search_page(self) -> list[Line]:
+        for lines in self._search_frames(15):
+            if _search_page(lines):
+                return lines
+        raise UnresolvedScreen("未确认「推荐热词」页面，保留当前画面")
+
+    def _reposition_search_entry(self, previous: TaskRow, lines: list[Line]) -> TaskRow:
+        heading = self._open_task_heading(SEARCH_TASK, lines)
+        down = (heading.cy if heading is not None else previous.y) >= 900
+        for direction in (down, not down):
+            try:
+                self.adb.swipe(down=direction, distance=(.08, .12))
+            except SearchActionUnconfirmed:
+                pass
+            fresh = self.lines(focus_navigation=True)
+            if not self._is_task_list(fresh):
+                raise UnresolvedScreen("调整搜索入口时已离开任务中心，保留当前画面")
+            target = self._locate(SEARCH_TASK, attempts=5, initial=fresh)
+            if (target is not None and self._task_entry_visible(target) and not self.deny_reason(target)
+                    and abs(target.bounds[1] - previous.bounds[1]) >= 30):
+                return target
+            if not self._is_task_list(self.lines(focus_navigation=True)):
+                break
+        raise UnresolvedScreen("调整位置后未确认可点击的「搜索看广告」入口")
+
+    def _enter_search_task(self, row: TaskRow) -> list[Line]:
+        for attempt in range(3):
+            try:
+                self.tap_target(row.bounds, row.action, row=row)
+            except (SearchActionUnconfirmed, ScreenNotRecognized):
+                # 重新读取页面，区分已跳转与仍停留在任务中心。
+                pass
+            center_frames = 0
+            for lines in self._search_frames(15, entry=True):
+                if _search_page(lines):
+                    report_progress("task.search.entered", "已确认「推荐热词」页面", task=SEARCH_TASK)
+                    return lines
+                center_frames = center_frames + 1 if self._is_task_list(lines) else 0
+                if center_frames >= 3:
+                    break
+            else:
+                raise UnresolvedScreen("搜索入口操作后，未确认「推荐热词」或任务中心，保留当前画面")
+            if attempt < 2:
+                report_progress("task.search.retry", "仍在任务中心，滚动调整「去搜索」的位置后复核", task=SEARCH_TASK)
+                row = self._reposition_search_entry(row, lines)
+        raise UnresolvedScreen("已调整搜索入口并复核，页面仍停在任务中心")
+
+    def _watch_search_ad(self, previous: SearchAdReceipt | None) -> SearchAdReceipt:
+        saw_timer = False
+        same_since: float | None = None
+        with progress.ad_countdown(progress.APP_KUAISHOU, SEARCH_TASK, 100) as observe:
+            for lines in self._search_frames(100):
+                if _search_offer_heading(lines):
+                    same_since = None
+                    continue
+                badge = _search_ad_badge(lines)
+                if badge is None:
+                    same_since = None
+                    if any(SEARCH_AD_PARTIAL_TIMER_RE.search(text) for text in _search_badge_texts(lines)):
+                        saw_timer = True
+                    continue
+                seconds, amount = badge
+                if seconds is not None:
+                    saw_timer = True
+                    observe(seconds)
+                    continue
+                receipt = SearchAdReceipt(amount, _search_ad_content(lines))
+                if (previous is None or saw_timer or amount != previous.amount
+                        or _search_ad_changed(previous.content, receipt.content)):
+                    report_progress("search.ad.receipt", f"已成功领取 {amount} 金币", task=SEARCH_TASK, delta=amount)
+                    progress.coin_event(SEARCH_TASK, amount)
+                    return receipt
+                now = self.adb.active_time()
+                if same_since is None:
+                    same_since = now
+                elif now - same_since >= SEARCH_SAME_RECEIPT_WAIT:
+                    report_progress("search.ad.same_receipt",
+                                    f"同额 {amount} 金币回执持续可见，返回后以任务中心余额核对",
+                                    task=SEARCH_TASK)
+                    return receipt
+        raise UnresolvedScreen("未读到当前搜索广告的到账提示，保留当前画面")
+
+    def _after_search_ad(self, amount: int) -> list[Line] | None:
+        went_back = False
+        offered = False
+        for lines in self._search_frames(25):
+            offer = _search_offer(lines)
+            if offer is not None:
+                def next_ad(fresh: Sequence[Line]) -> Line | None:
+                    current = _search_offer(fresh)
+                    return current[1] if current is not None and (offer[0] is None or current[0] == offer[0]) else None
+
+                note = f"续看最高领 {offer[0]} 金币" if offer[0] is not None else "已确认续看奖励弹窗"
+                report_progress("search.ad.offer", note, task=SEARCH_TASK)
+                offered = True
+                try:
+                    self.tap_target(offer[1].bounds, offer[1].text.strip(), locate_line=next_ad, focus_search=True)
+                except SearchActionUnconfirmed:
+                    continue
+                return None
+            if _search_page(lines):
+                return lines
+            badge = _search_ad_badge(lines)
+            if offered and badge is not None and not _search_offer_heading(lines):
+                return None
+            if not went_back and not _search_offer_heading(lines) and badge == (None, amount):
+                try:
+                    self._search_back()
+                except SearchActionUnconfirmed:
+                    continue
+                went_back = True
+        raise UnresolvedScreen(f"已确认领取 {amount} 金币，未确认续看弹窗或返回推荐热词")
+
+    def _leave_search_page(self) -> None:
+        sent = False
+        try:
+            self._search_back()
+            sent = True
+        except SearchActionUnconfirmed:
+            pass
+        for lines in self._search_frames(12):
+            if self._is_center(lines):
+                return
+            exits = [line for line in lines if line.text.strip() == "仍要退出" and 1200 <= line.cy <= 1870]
+            if len(exits) == 1 and any(line.text.strip() == "继续赚金币" for line in lines):
+                try:
+                    self.tap_line(exits[0])
+                except SearchActionUnconfirmed:
+                    continue
+                break
+            if not sent and _search_page(lines):
+                try:
+                    self._search_back()
+                    sent = True
+                except SearchActionUnconfirmed:
+                    continue
+        else:
+            raise UnresolvedScreen("搜索已结束，未确认返回任务中心")
+        if not any(self._is_center(lines) for lines in self._search_frames(10)):
+            raise UnresolvedScreen("搜索已结束，未确认返回任务中心")
+
+    def _run_search(self, initial: list[Line] | None = None) -> str:
+        lines = initial if initial is not None else self._wait_search_page()
+        handled: set[str] = set()
+        previous_rows: tuple[tuple[str, int], ...] | None = None
+        no_movement = 0
+        completed = 0
+        while time.time() - self.adb.recovery_seconds < self.deadline:
+            rows = _search_keywords(lines)
+            pending = [(word, button) for word, button in rows if word not in handled]
+            if pending:
+                word, button = pending[0]
+                handled.add(word)
+                if reason := safety.check(word, self.rules):
+                    report_progress("search.keyword.skip", f"跳过「{word}」", task=SEARCH_TASK, extra=reason)
+                    continue
+
+                def keyword_button(fresh: Sequence[Line]) -> Line | None:
+                    return dict(_search_keywords(fresh)).get(word) if _search_page(fresh) else None
+
+                report_progress("search.keyword", f"推荐热词「{word}」", task=SEARCH_TASK)
+                while True:
+                    try:
+                        self.tap_target(button.bounds, "去搜索", allow_nav=True,
+                                        locate_line=keyword_button, focus_search=True)
+                        break
+                    except SearchActionUnconfirmed:
+                        for fresh in self._search_frames(15):
+                            if _search_ad_badge(fresh) is not None or _search_offer_heading(fresh):
+                                button = None
+                                break
+                            if (located := keyword_button(fresh)) is not None:
+                                button = located
+                                break
+                        else:
+                            raise UnresolvedScreen("重连后未确认原热词入口或已打开的广告")
+                        if button is None:
+                            break
+                receipt = None
+                while True:
+                    receipt = self._watch_search_ad(receipt)
+                    back = self._after_search_ad(receipt.amount)
+                    if back is not None:
+                        lines = back
+                        break
+                previous_rows, no_movement = None, 0
+                completed += 1
+                continue
+
+            buttons = _search_buttons(lines)
+            labels = {button.bounds: word for word, button in rows}
+            current = tuple((labels.get(button.bounds, ""), round(button.cy / 26)) for button in buttons)
+            end = _search_list_end(lines)
+            no_movement = no_movement + 1 if current == previous_rows else 0
+            if end or no_movement >= 2:
+                visible = len(buttons)
+                if visible > len(rows):
+                    raise UnresolvedScreen("仍有「去搜索」按钮未能匹配推荐热词，保留当前列表")
+                if not end and not visible and completed == 0:
+                    raise UnresolvedScreen("未识别到可执行的推荐热词，保留当前列表")
+                self._leave_search_page()
+                message = f"已处理 {completed} 个推荐热词"
+                report_progress("search.done", message, task=SEARCH_TASK)
+                return f"done:{message}"
+            previous_rows = current
+            try:
+                self.adb.swipe(down=True, distance=(0.16, 0.23))
+            except SearchActionUnconfirmed:
+                pass
+            lines = self._wait_search_page()
+        raise UnresolvedScreen("已到搜索任务的运行时限，保留当前画面")
+
+    def open_task(self, title: str) -> int:
+        """从控制台进入指定任务，有独立执行流程的任务在这里运行。"""
+        self.adb.task_title = title
+        top = self.scroll_top()
+        report_progress("task.list.top", "已确认「去赚钱」初始位置，开始向下查找任务", task=title)
+        attempts = 16
+        row = self._locate(title, attempts=attempts, initial=top)
+        if row is None or not self._task_entry_visible(row):
+            report_progress("task.open", "从顶部扫描及分区 OCR 后仍未确认任务入口", task=title, level="warn")
+            return 2
+        reason = self.deny_reason(row)
+        if reason:
+            report_progress("task.open", "跳过", task=title, level="warn", extra=reason)
+            return 2
+        if title == SEARCH_TASK:
+            record = earnings.start("kuaishou", title, self.read_center_coins(), serial=self.adb.serial or None)
+            status = "unconfirmed"
+            try:
+                self._run_search(self._enter_search_task(row))
+                status = "done"
+                return 0
+            finally:
+                after = None
+                try:
+                    if not self.adb.recovery_expired:
+                        after = self.read_center_coins()
+                except AdbRecoveryExpired:
+                    status = "unconfirmed"
+                    raise
+                finally:
+                    record.finish(after, status)
+        self.tap_target(row.bounds, row.action, row=row)
+        report_progress("task.open", "已点击任务入口，请在手机画面继续", task=title)
+        return 0
+
     # --- 主循环
     def run(self) -> int:
         self.adb.ensure()
@@ -1393,6 +2170,16 @@ class KuaishouRewards:
         if not self.ensure_center():
             report_progress("task.error", "无法进入「去赚钱」任务中心", level="error")
             return 2
+        if self.args.open_task:
+            return self.open_task(self.args.open_task)
+        if self.args.claim_pending:
+            self.scroll_top()
+            result = self.claim_all()
+            if result is None:
+                report_progress("claim_all", "当前未找到待领奖励", task="一键领取")
+            return 0 if result is None or result.startswith("+") else 2
+
+        self.scroll_top()
         self.coin_start, cash = self.read_balance()
         mode = "开始扫描" if self.args.dry_run else "开始运行"
         details = (f"设备 {self.adb.serial or '默认设备'} | 现金 {cash if cash is not None else '未读到'}"
@@ -1496,11 +2283,14 @@ class KuaishouRewards:
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="快手极速版「去赚钱」任务自动化（OCR 驱动）")
     p.add_argument("--serial", default=DEFAULT_SERIAL, help="adb 设备序列号")
-    p.add_argument("--minutes", type=float, default=15.0, help="总时间预算（分钟）")
+    p.add_argument("--minutes", type=float, default=15.0, help="总时间预算（分钟），搜索看广告用 0 表示持续到结束")
     p.add_argument("--rounds", type=int, default=3, help="最多轮数")
-    p.add_argument("--dry-run", action="store_true", help="导航并扫描任务中心，跳过任务与领奖")
+    mode = p.add_mutually_exclusive_group()
+    mode.add_argument("--dry-run", action="store_true", help="导航并扫描任务中心，跳过任务与领奖")
+    mode.add_argument("--claim-pending", action="store_true", help="只点击任务中心上一键领取")
+    mode.add_argument("--open-task", choices=OPEN_TASK_ACTIONS, help="打开指定任务入口，搜索看广告会自动执行")
     p.add_argument("--only", default="", help="只执行标题匹配该正则的任务")
-    p.add_argument("--allow", default="", help="额外允许的标题正则（优先于黑名单）")
+    p.add_argument("--allow", default="", help="额外允许的标题正则（安全拦截优先）")
     p.add_argument("--deny", default="", help="追加黑名单正则，逗号分隔")
     p.add_argument("--verbose", action="store_true", help="输出调试日志")
     return p
@@ -1519,11 +2309,12 @@ def _run_cli(argv: Optional[Sequence[str]] = None) -> int:
     except SystemExit:
         raise
     except ScreenNotRecognized as exc:
-        app.recover(str(exc), allow_dismiss=False)
-        report_progress("task.error", str(exc), level="error")
+        if not args.open_task:
+            app.recover(str(exc), allow_dismiss=False)
+        report_progress("task.error", str(exc), task=app.adb.task_title, level="error")
         return 2
     except (FlowError, RuntimeError) as exc:
-        report_progress("task.error", str(exc), level="error")
+        report_progress("task.error", str(exc), task=app.adb.task_title, level="error")
         return 2
 
 

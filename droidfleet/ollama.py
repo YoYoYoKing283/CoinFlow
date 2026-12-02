@@ -50,15 +50,15 @@ def is_private_ollama_host(host: str) -> bool:
             or (octets[0] == 192 and octets[1] == 168))
 
 
-def model_settings() -> tuple[str, str] | None:
+def _env_settings() -> dict[str, str]:
     config = Path(__file__).resolve().parent.parent / ".env"
     try:
-        contents = config.read_text(encoding="utf-8")
+        contents = config.read_text(encoding="utf-8-sig")
     except FileNotFoundError:
         contents = ""
     except OSError as error:
         raise OllamaFailure(f"无法读取 .env：{error}") from error
-    values: dict = {}
+    values: dict[str, str] = {}
     for raw_line in contents.splitlines():
         line = raw_line.strip()
         if line.startswith("#"):
@@ -71,9 +71,12 @@ def model_settings() -> tuple[str, str] | None:
         if len(value) >= 2 and value[0] in ("\"", "'") and value[-1] == value[0]:
             value = value[1:-1]
         values[key] = value
-    settings = dict(values)
-    settings.update(os.environ)
+    values.update(os.environ)
+    return values
 
+
+def model_settings() -> tuple[str, str] | None:
+    settings = _env_settings()
     model = settings.get("DROIDFLEET_MODEL")
     if model is None:
         raise OllamaFailure(".env 缺少 DROIDFLEET_MODEL")
@@ -86,19 +89,33 @@ def model_settings() -> tuple[str, str] | None:
     return (model, endpoint)
 
 
-def _validate_ollama_endpoint(address: str | None) -> str:
+def ocr_model_settings() -> tuple[str, str] | None:
+    settings = _env_settings()
+    backend = settings.get("DROIDFLEET_OCR_BACKEND", "system").strip().lower()
+    if backend == "system":
+        return None
+    if backend != "ollama":
+        raise OllamaFailure("DROIDFLEET_OCR_BACKEND 应为 system 或 ollama")
+    model = settings.get("DROIDFLEET_OCR_MODEL", "").strip()
+    if not model or "cloud" in model.lower():
+        raise OllamaFailure("请在 DROIDFLEET_OCR_MODEL 中指定自托管视觉模型")
+    return model, _validate_ollama_endpoint(settings.get("DROIDFLEET_OCR_URL"), key="DROIDFLEET_OCR_URL")
+
+
+def _validate_ollama_endpoint(address: str | None, *, key: str = "DROIDFLEET_OLLAMA_URL") -> str:
+    error_message = f"{key} 必须是本机或私有局域网 Ollama 的 HTTP(S) 地址"
     if not address:
-        raise OllamaFailure("DROIDFLEET_OLLAMA_URL 必须是本机或私有局域网 Ollama 的 HTTP(S) 地址")
+        raise OllamaFailure(error_message)
     try:
         parsed = urlsplit(address)
     except ValueError as error:
-        raise OllamaFailure("DROIDFLEET_OLLAMA_URL 必须是本机或私有局域网 Ollama 的 HTTP(S) 地址") from error
+        raise OllamaFailure(error_message) from error
     scheme = (parsed.scheme or "").lower()
     host = (parsed.hostname or "").lower()
     if (scheme not in ("http", "https") or not host or not is_private_ollama_host(host)
             or parsed.username is not None or parsed.password is not None
             or parsed.query or parsed.fragment):
-        raise OllamaFailure("DROIDFLEET_OLLAMA_URL 必须是本机或私有局域网 Ollama 的 HTTP(S) 地址")
+        raise OllamaFailure(error_message)
     return address
 
 
@@ -199,18 +216,19 @@ def _shrink(image: bytes, limit: int = 900) -> bytes:
 
 
 def image_chat(settings: tuple[str, str], image: bytes, prompt: str, schema: dict, *,
-               token_limit: int = 512, timeout: float = 90) -> bytes:
+               token_limit: int = 512, timeout: float = 90, context_limit: int = 4096,
+               image_limit: int = 900) -> bytes:
     name, endpoint = settings
     request = {
         "model": name,
         "stream": False,
         "think": False,
         "format": schema,
-        "options": {"temperature": 0, "num_ctx": 4096, "num_predict": token_limit},
+        "options": {"temperature": 0, "num_ctx": context_limit, "num_predict": token_limit},
         "messages": [{
             "role": "user",
             "content": prompt,
-            "images": [base64.b64encode(_shrink(image)).decode("ascii")],
+            "images": [base64.b64encode(_shrink(image, image_limit)).decode("ascii")],
         }],
     }
     body = json.dumps(request, ensure_ascii=False).encode("utf-8")
